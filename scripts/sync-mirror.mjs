@@ -30,7 +30,7 @@ if (!syncRes.ok) {
 const syncBody = await syncRes.json().catch(() => ({}))
 console.log(`📡 同步任务已受理:`, JSON.stringify(syncBody))
 
-const deadline = Date.now() + 90_000
+const deadline = Date.now() + 360_000
 while (Date.now() < deadline) {
   try {
     const checkRes = await fetch(`${LATEST_URL}?_t=${Date.now()}`, {
@@ -43,7 +43,7 @@ while (Date.now() < deadline) {
           `\n✅ 中国大陆镜像源 (registry.npmmirror.com) 已同步至最新版本 v${targetVersion}！`,
         )
         console.log(
-          `   国内用户现在可直接在 DeepSeek Harness「插件 → + 添加插件」中输入 ${pkgName} 安装。`,
+          `   请在 DeepSeek Harness 核对已安装版本。观察期内如需该版本，请先确认来源并指定 ${pkgName}@${targetVersion}。`,
         )
         process.exit(0)
       }
@@ -52,10 +52,10 @@ while (Date.now() < deadline) {
   } catch {
     // Retry until deadline.
   }
-  await new Promise(r => setTimeout(r, 2500))
+  await new Promise(r => setTimeout(r, 10000))
 }
 
 console.warn(
-  `⚠️ 90 秒内未确认镜像版本和完整性，可稍后访问 https://npmmirror.com/package/${pkgName} 查看同步进度。`,
+  `⚠️ 6 分钟内未确认镜像版本和完整性，可稍后访问 https://npmmirror.com/package/${pkgName} 查看同步进度。`,
 )
 process.exitCode = 1

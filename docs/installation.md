@@ -2,6 +2,14 @@
 
 在 DeepSeek Harness 桌面端选择「插件 → + 添加插件」，输入 `dsh-plugin-lyrouter-media`。重启客户端并打开新会话，查看右侧 LYRouter Studio。安装前可核对 [npm 版本](https://www.npmjs.com/package/dsh-plugin-lyrouter-media?activeTab=versions) 与 [发布记录](https://github.com/lyrouter/dsh-plugin-lyrouter-media/releases)。
 
+## 如何确认安装的版本
+
+安装后在「插件 → 已安装插件」打开详情，查看「当前版本」。新装时，使用包名会由宿主选择符合安装策略的版本。对新发布的包，可能暂时选中上一版。镜像显示的最新版本与客户端实际选中的版本可能不同。
+
+- 不急于升级时，等观察期结束再安装。pnpm 的 [minimumReleaseAge](https://pnpm.io/settings/dependency-resolution#minimumreleaseage) 默认值为 1440 分钟，客户端可调整。
+- 已核对发布来源且需要 0.2.1 时，在「添加插件」输入 `dsh-plugin-lyrouter-media@0.2.1`，确认版本后点击「立即启用」。在本次测试的 DeepSeek Harness Web 环境中，指定版本会将该版本记为观察期例外。请遵守组织的安装策略，无需全局关闭安全设置。
+- 若已安装旧版，请先阅读下方升级说明。查询版本时以插件详情中的实际版本为准。
+
 ## 首次配置
 
 登录 [LYRouter 控制台](https://platform.lyrouter.com)，取得 API Key。使用画布内的密钥设置，或在宿主添加地址为 `https://api.lyrouter.com/v1` 的服务商。可以先请 Agent 列出可用的媒体模型，确认账号与连接。生成和提示词润色可能计费。

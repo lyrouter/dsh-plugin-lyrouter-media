@@ -10,13 +10,15 @@
 
 ## 安装与连接
 
-1. 在 DeepSeek Harness 桌面端打开「插件 → + 添加插件」，选择 npm 官方源或中国大陆镜像源，输入下方包名并安装。
+1. 在 DeepSeek Harness 桌面端打开「插件 → + 添加插件」，选择 npm 官方源或中国大陆镜像源，输入下方包名并安装，完成后点击「立即启用」。
 2. 重启客户端，打开新会话和右侧的 **LYRouter Studio**。
 3. 在画布内保存 LYRouter API Key，或在 DeepSeek Harness 模型服务商中配置 `https://api.lyrouter.com/v1` 和对应的 Key。已有该服务商的用户可以直接复用。
 
 ```text
 dsh-plugin-lyrouter-media
 ```
+
+**要安装指定版本 0.2.1**，请输入 `dsh-plugin-lyrouter-media@0.2.1`。新版本发布后，宿主的供应链安全策略可能暂时自动选择上一版。请先核对来源和版本，或等待观察期结束。详见[安装说明](https://github.com/lyrouter/dsh-plugin-lyrouter-media/blob/main/docs/installation.md)。
 
 插件代码按 MIT 许可提供。模型调用需要 LYRouter 账号，生图、视频和提示词润色可能产生费用。先在[控制台](https://platform.lyrouter.com)确认可用模型和价格。请勿把密钥粘贴到聊天消息或公开反馈中。
 
