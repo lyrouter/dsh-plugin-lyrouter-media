@@ -1,0 +1,128 @@
+{
+  "name": "dsh-plugin-lyrouter-media",
+  "version": "0.2.1",
+  "description": "LYRouter 官方 DeepSeek Harness 多模态插件：无限连线画布 Studio、AI 看图提示词润色、文生图/改图/8K 超分与有声视频生成 (Official LYRouter multimodal canvas & agent plugin for DeepSeek Harness).",
+  "homepage": "https://lyrouter.com",
+  "license": "MIT",
+  "author": {
+    "name": "LYRouter",
+    "email": "service@lyrouter.com",
+    "url": "https://lyrouter.com"
+  },
+  "bugs": {
+    "email": "service@lyrouter.com",
+    "url": "https://github.com/lyrouter/dsh-plugin-lyrouter-media/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "lyrouter",
+    "multimodal",
+    "ai-canvas",
+    "image-generation",
+    "video-generation",
+    "seedream",
+    "seedance",
+    "happywan",
+    "gemini-image"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "default": "./dist/client/dsh-entry.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "PRIVACY.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "scripts": {
+    "build:host": "tsc -p tsconfig.json",
+    "build:client": "node scripts/build-client.mjs",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --jsx react-jsx --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,DOM.Iterable --skipLibCheck --strict client/studio/main.tsx",
+    "studio:dev": "node dist/standalone.js",
+    "sync:mirror": "node scripts/sync-mirror.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test",
+    "test": "node tests/verify-contracts.mjs && node --test tests/grid-selection.test.mjs"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0-0",
+    "@deepseek-ai/dsh-credentials": ">=0.2.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-0",
+    "@deepseek-ai/dsh-settings": ">=0.2.0-0",
+    "@deepseek-ai/dsh-working-directory": ">=0.2.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": ">=0.2.0-0",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": ">=0.2.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-working-directory": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-host-webserver": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-slots": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-sidebar-right": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "next",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-host-webserver": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-settings": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-working-directory": "0.2.2-rc.5",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "@xyflow/react": "^12.5.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lyrouter/dsh-plugin-lyrouter-media.git"
+  },
+  "packageManager": "pnpm@11.28.5"
+}

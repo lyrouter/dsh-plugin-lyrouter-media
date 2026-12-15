@@ -1,0 +1,8 @@
+- insert:
+    - id: lyrouter-media
+      name: dsh-plugin-lyrouter-media
+      config:
+        defaultImageModel: bytedance/doubao-seedream-5.5
+        defaultEditModel: bytedance/doubao-seedream-5.5
+        defaultVideoModel: qwen/happywan
+        outputDir: outputs/lyrouter
