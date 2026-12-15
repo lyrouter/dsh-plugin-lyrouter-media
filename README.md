@@ -82,9 +82,9 @@
 
 ## 插件升级
 
-升级前建议备份画布、存储配置与本地作品。优先通过 DeepSeek Harness 插件页更新。如客户端仅提供卸载和安装入口，可卸载旧版后按包名重新安装，保留原工作区。
+打开 DeepSeek Harness 的「插件 → 已安装插件」。有新版本可用时，LYRouter Studio 旁会显示更新提示，直接点击 **「更新」** 即可，无需卸载重装。
 
-受镜像同步及客户端安装策略影响，新版本发布后按包名安装可能暂时选中上一版。重启后可在「插件 → 已安装插件」中核对当前版本。
+更新完成后，可在插件详情中查看「当前版本」。
 
 [安装、升级与常见问题](https://github.com/lyrouter/dsh-plugin-lyrouter-media/blob/main/docs/installation.md) · [更新记录](https://github.com/lyrouter/dsh-plugin-lyrouter-media/blob/main/CHANGELOG.md)
 
