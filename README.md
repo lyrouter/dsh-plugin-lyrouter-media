@@ -36,9 +36,9 @@ dsh-plugin-lyrouter-media
 | 生图与改图 | Seedream、Gemini、GPT-Image、Qwen Image、MiniMax H3 Image |
 | 视频 | HappyWan、Wan、Seedance、Magi-2、MiniMax H3 |
 | 提示词润色 | 将文字和所选图片、视频代表帧交给可用的视觉模型 |
-| 对话与画布 | Agent 生成结果可在画布中继续编辑，支持连线、分支、批量连接和自动排版 |
+| 对话与画布 | Agent 可通过 `lyrouter_canvas_action` 查看节点、创建草稿、连线和自动排版，生成结果可在画布中继续编辑 |
 
-具体能力以账号可用模型和接口为准。常规生成时，插件将 Seedance 2.0 的正时长限制在 4–15 秒，2.5 限制在 4–30 秒。Seedance 视频编辑沿用原视频时长。
+具体能力以账号可用模型和接口为准。常规生成时，插件将 Seedance 2.0 的正时长限制在 4–15s，2.5 限制在 4–30s。Seedance 视频编辑沿用原视频时长。
 
 默认不启用图床。直传仍会把所选素材发给模型服务。需要公网链接时可配置 OSS、COS、S3、R2 或自有 Webhook。**免费临时托管由第三方 tmpfiles.org 提供，可能泄露数据，请勿用于隐私或机密素材。** 每次实际上传前需要确认。详见[数据处理说明](https://github.com/lyrouter/dsh-plugin-lyrouter-media/blob/main/PRIVACY.md)。
 
