@@ -1556,6 +1556,15 @@ try {
         'running',
         'POST /nodes/:id/run 202 response must immediately carry status="running" to prevent SSE clobbering',
       )
+      // A 202 leaves the worker running. Reload through the same board queue
+      // so the last save finishes before teardown removes the workspace.
+      const runId = runStatusDraft.node.id
+      assert.equal((await waitNodeTerminal(runId)).status, 'completed')
+      const reloaded = new CanvasStore(workspaceDir, 'outputs/lyrouter', {
+        globalBoardPath: join(process.env.DSH_HOME, 'lyrouter-board.json'),
+      })
+      await reloaded.ensureLoaded()
+      assert.equal(reloaded.getNode(runId)?.status, 'completed')
 
       const editRenderExplicit = tEdit.output.render(
         { prompt: 'watercolor', imagePath: '/tmp/a.png', extraImagePaths: ['/tmp/b.png'], maskPath: '/tmp/m.png', model: 'google/gemini-nano-banana-3', size: '2K', aspectRatio: '16:9' },
