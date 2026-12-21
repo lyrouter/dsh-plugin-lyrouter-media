@@ -156,7 +156,12 @@ try {
   context = await chromium.launchPersistentContext(join(studio.root, 'browser'), {
     executablePath: process.env.CHROME_BIN || undefined,
     headless: true, viewport: { width: 1500, height: 1080 },
-    env: { ...process.env, HOME: join(studio.root, 'home'), TMPDIR: join(studio.root, 'tmp') },
+    env: {
+      ...process.env,
+      HOME: join(studio.root, 'home'),
+      // The checkout path on GitHub Actions exceeds Chrome's Unix socket limit.
+      TMPDIR: process.env.RUNNER_TEMP || join(studio.root, 'tmp'),
+    },
     args: ['--disable-background-networking','--disable-component-update','--no-first-run','--disable-sync',
       '--disable-features=OptimizationHints,MediaRouter','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
     permissions: ['clipboard-read', 'clipboard-write'],
