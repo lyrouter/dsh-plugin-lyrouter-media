@@ -94,7 +94,12 @@ try {
   base = 'http://127.0.0.1:' + server.address().port
   browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN || undefined, headless: true,
-    env: { ...process.env, HOME:join(root,'home'), TMPDIR:join(root,'tmp') },
+    env: {
+      ...process.env,
+      HOME: join(root, 'home'),
+      // The checkout path on GitHub Actions exceeds Chrome's Unix socket limit.
+      TMPDIR: process.env.RUNNER_TEMP || join(root, 'tmp'),
+    },
     args: ['--disable-background-networking','--disable-component-update','--no-first-run','--disable-sync',
       '--disable-features=OptimizationHints,MediaRouter','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
   })
