@@ -18,7 +18,11 @@ import type { CanvasNodeData } from '../types.js'
 
 interface ImageLightboxModalProps {
   node: CanvasNodeData
-  initialIndex?: number
+  imageCards: CanvasNodeData[]
+  currentIndex: number
+  onNavigate: (nodeId: string, index: number) => void
+  onSpawn: (node: CanvasNodeData, index: number, kind: 'image' | 'video') => void
+  onCopyImage: (node: CanvasNodeData, index: number) => void
   onClose: () => void
   onSelectGridImage?: (nodeId: string, index: number) => void
   onCopyPrompt?: (prompt: string) => void
@@ -29,7 +33,11 @@ const MAX_ZOOM = 6
 
 export function ImageLightboxModal({
   node,
-  initialIndex = 0,
+  imageCards,
+  currentIndex,
+  onNavigate,
+  onSpawn,
+  onCopyImage,
   onClose,
   onSelectGridImage,
   onCopyPrompt,
@@ -41,10 +49,8 @@ export function ImageLightboxModal({
         ? [node.filePath]
         : []
 
-  const clampIdx = (idx: number) =>
-    Math.min(Math.max(idx, 0), Math.max(0, allFiles.length - 1))
-
-  const [currentIndex, setCurrentIndex] = useState(() => clampIdx(initialIndex))
+  const cardIndex = imageCards.findIndex(card => card.id === node.id)
+  const canNavigate = imageCards.length > 1 || allFiles.length > 1
   const [zoom, setZoom] = useState(1)
   const [isActualPixelMode, setIsActualPixelMode] = useState(false)
   const [pan, setPan] = useState({ x: 0, y: 0 })
@@ -68,19 +74,23 @@ export function ImageLightboxModal({
     setPan({ x: 0, y: 0 })
   }, [])
 
-  const goPrev = useCallback(() => {
-    if (allFiles.length <= 1) return
-    setCurrentIndex(prev => (prev - 1 + allFiles.length) % allFiles.length)
+  const go = useCallback((direction: -1 | 1) => {
+    if (!canNavigate) return
+    const nextIndex = currentIndex + direction
+    if (nextIndex >= 0 && nextIndex < allFiles.length) {
+      onNavigate(node.id, nextIndex)
+    } else if (imageCards.length > 1) {
+      const nextCard = imageCards[(cardIndex + direction + imageCards.length) % imageCards.length]
+      const count = nextCard.filePaths?.length || 1
+      onNavigate(nextCard.id, direction === -1 ? count - 1 : 0)
+    } else {
+      onNavigate(node.id, (nextIndex + allFiles.length) % allFiles.length)
+    }
     setNaturalSize(null)
     resetView()
-  }, [allFiles.length, resetView])
-
-  const goNext = useCallback(() => {
-    if (allFiles.length <= 1) return
-    setCurrentIndex(prev => (prev + 1) % allFiles.length)
-    setNaturalSize(null)
-    resetView()
-  }, [allFiles.length, resetView])
+  }, [allFiles.length, canNavigate, cardIndex, currentIndex, imageCards, node.id, onNavigate, resetView])
+  const goPrev = useCallback(() => go(-1), [go])
+  const goNext = useCallback(() => go(1), [go])
 
   const adjustZoom = useCallback((delta: number) => {
     setIsActualPixelMode(false)
@@ -177,6 +187,7 @@ export function ImageLightboxModal({
       <div className="lightbox-topbar" onClick={e => e.stopPropagation()}>
         <div className="lightbox-meta">
           <span className="badge image">{shortModel}</span>
+          <span className="badge meta">卡片 {cardIndex + 1} / {imageCards.length}</span>
           {allFiles.length > 1 && (
             <span className="badge meta">
               子图 #{currentIndex + 1} / {allFiles.length}
@@ -186,6 +197,9 @@ export function ImageLightboxModal({
         </div>
 
         <div className="lightbox-controls">
+          <button type="button" className="mini-btn" data-lightbox-action="spawn-edit" onClick={() => onSpawn(node, currentIndex, 'image')}>🪄 以此图改图</button>
+          <button type="button" className="mini-btn" data-lightbox-action="spawn-video" onClick={() => onSpawn(node, currentIndex, 'video')}>🎬 以此图生视频</button>
+          <button type="button" className="mini-btn" data-lightbox-action="copy-image" onClick={() => onCopyImage(node, currentIndex)}>📋 复制图片</button>
           {allFiles.length > 1 && onSelectGridImage && (
             <button
               type="button"
@@ -292,7 +306,7 @@ export function ImageLightboxModal({
           dragStartRef.current = null
         }}
       >
-        {allFiles.length > 1 && (
+        {canNavigate && (
           <button
             type="button"
             className="lightbox-nav-arrow left"
@@ -331,7 +345,7 @@ export function ImageLightboxModal({
           />
         )}
 
-        {allFiles.length > 1 && (
+        {canNavigate && (
           <button
             type="button"
             className="lightbox-nav-arrow right"
@@ -356,7 +370,7 @@ export function ImageLightboxModal({
                 type="button"
                 className={`lightbox-thumb-item ${idx === currentIndex ? 'active' : ''}`}
                 onClick={() => {
-                  setCurrentIndex(idx)
+                  onNavigate(node.id, idx)
                   setNaturalSize(null)
                   resetView()
                 }}

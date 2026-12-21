@@ -16,22 +16,15 @@ export {
   type LoadedImageHostState,
 } from './image-host/config.js'
 export {
-  defaultHostConsentManager,
   executePlannedHostUploads,
-  HostConsentManager,
-  ImageHostConsentRequiredError,
   ImageHostRequiredError,
-  type ApprovedSlotRecord,
-  type ApprovedUploadGrant,
   type PlannedUploadFile,
 } from './image-host/policy.js'
 export { runHostConnectivityProbe as testImageHostConnectivity } from './image-host/probe.js'
 export { createHostAdapter, getHostDisplayName } from './image-host/registry.js'
 export {
   HostAdapterError,
-  type ConsentPlanFileSummary,
   type HostAdapter,
-  type HostConsentPlanSummary,
   type HostId,
   type HostObject,
   type HostProbeResult,

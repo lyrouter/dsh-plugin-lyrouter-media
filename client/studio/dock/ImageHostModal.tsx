@@ -30,7 +30,7 @@ export function ImageHostModal({
   onCopyAgentGuidance,
   onClose,
 }: Props) {
-  const initialProvider: HostProvider = status?.provider ?? 'none'
+  const initialProvider: HostProvider = status?.provider ?? 'lyrouter-assets'
   const [provider, setProvider] = useState<HostProvider>(initialProvider)
   const [uploadMode, setUploadMode] = useState<'auto' | 'always-host' | 'data-uri-only'>(
     status?.uploadMode ?? 'auto',
@@ -58,14 +58,12 @@ export function ImageHostModal({
 
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
-  const [tempTestConfirmOpen, setTempTestConfirmOpen] = useState(false)
   const [probeResult, setProbeResult] = useState<HostProbeResult | null>(null)
   const [error, setError] = useState('')
 
   const handleSwitchProvider = (nextProv: HostProvider) => {
     setProvider(nextProv)
     setProbeResult(null)
-    setTempTestConfirmOpen(false)
     setError('')
     // Reset provider-specific draft fields so old endpoints/buckets/keys never leak across providers
     if (nextProv === initialProvider) {
@@ -143,15 +141,13 @@ export function ImageHostModal({
     return base
   }
 
-  const executeConnectivityProbe = async (confirmTempTest = false) => {
+  const executeConnectivityProbe = async () => {
     setTesting(true)
-    setTempTestConfirmOpen(false)
     setError('')
     setProbeResult(null)
     try {
       const res = await api.testImageHost({
         ...buildCurrentPayload(),
-        ...(confirmTempTest ? { confirmTempTest: true } : {}),
       })
       setProbeResult(res.probe)
     } catch (err) {
@@ -161,15 +157,7 @@ export function ImageHostModal({
     }
   }
 
-  const handleClickTest = () => {
-    if (provider === 'free-temp') {
-      setTempTestConfirmOpen(true)
-      setProbeResult(null)
-      setError('')
-      return
-    }
-    void executeConnectivityProbe(false)
-  }
+  const handleClickTest = () => { void executeConnectivityProbe() }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -226,9 +214,7 @@ export function ImageHostModal({
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, marginBottom: 4 }}>
             <AlertTriangle size={14} /> 什么时候需要托管？
           </div>
-          默认优先将本地参考图片直接提交给模型（直传仍会将素材发送给 LYRouter 与上游模型服务）。仅当提交
-          <strong>参考视频/音频</strong>、超大图片组，或需要公网 HTTPS 链接时才使用托管服务。推荐使用私有桶限时签名（阿里云 OSS / 腾讯云 COS / S3 / R2），未配置或未确认前本插件
-          <strong>绝不会静默外传</strong>本地素材。
+          参考图按整组提交。合计超过 12 MiB、组内已有链接或模型要求链接时，智能自动会将需要托管的素材上传到所选服务。仅支持直传的模型除外。生成时才处理选中的素材。
           {triggeredLocalPaths && triggeredLocalPaths.length > 0 && (
             <div style={{ marginTop: 6, fontSize: 11.5 }}>
               当前涉及文件：<code>{triggeredLocalPaths.join(', ')}</code>
@@ -290,7 +276,7 @@ export function ImageHostModal({
               <option value="r2">Cloudflare R2</option>
               <option value="s3">AWS S3 / S3 兼容存储</option>
               <option value="webhook">自定义 Multipart Webhook</option>
-              <option value="free-temp">tmpfiles.org（第三方免费临时托管，每次上传前确认）</option>
+              <option value="lyrouter-assets">LYRouter 官方素材库</option>
             </select>
           </div>
 
@@ -308,29 +294,7 @@ export function ImageHostModal({
           </div>
         </div>
 
-        {/* Persistent inline privacy risk warning for tmpfiles.org */}
-        {provider === 'free-temp' && (
-          <div
-            style={{
-              padding: '10px 12px',
-              borderRadius: 10,
-              background: 'rgba(239, 68, 68, 0.12)',
-              border: '1px solid rgba(248, 113, 113, 0.42)',
-              color: '#fecaca',
-              fontSize: 12,
-              lineHeight: 1.6,
-              wordBreak: 'break-word',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, color: '#fca5a5', marginBottom: 4 }}>
-              <ShieldAlert size={14} /> 第三方服务，存在数据泄漏风险
-            </div>
-            免费临时托管由第三方 tmpfiles.org 提供。上传后，第三方会收到文件，获得链接的人也可能查看、下载或转发文件。请勿上传含有个人隐私、证件、人脸、客户资料、未公开设计稿或商业秘密的图片、音频和视频。文件保留时间由第三方决定，LYRouter 无法保证按时删除或彻底清除副本。
-            <div style={{ marginTop: 6, fontSize: 11.5, color: '#fde68a' }}>
-              说明：保存此选项仅记录偏好，不会自动上传。每次实际上传图片或音视频前均会弹出本次真实文件清单供你单独确认（单文件上限 50 MB；大文件或正式生产建议改用 OSS / COS / R2）。
-            </div>
-          </div>
-        )}
+        {provider === 'lyrouter-assets' && <p className="field-hint">复用 LYRouter API Key。测试连接会上传一张合成图，占用一次免费素材上传额度。有效签名链接可被持有者读取。</p>}
 
         {/* Alibaba Cloud OSS Form */}
         {provider === 'oss' && (
@@ -661,45 +625,6 @@ export function ImageHostModal({
                 onChange={e => setSecretToken(e.target.value)}
                 placeholder="写入 DSH 原生凭证库"
               />
-            </div>
-          </div>
-        )}
-
-        {/* Dedicated confirmation prompt for tmpfiles.org synthetic probe */}
-        {tempTestConfirmOpen && provider === 'free-temp' && (
-          <div
-            style={{
-              padding: '10px 12px',
-              borderRadius: 10,
-              background: 'rgba(245, 158, 11, 0.14)',
-              border: '1px solid rgba(251, 191, 36, 0.45)',
-              color: '#fde68a',
-              fontSize: 12,
-              lineHeight: 1.55,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-            }}
-          >
-            <div>
-              将向第三方 <strong>tmpfiles.org</strong> 上传插件生成的测试图片。第三方可访问该文件，存在数据泄漏风险。请勿使用隐私数据。本次测试不会发送你的素材，也不会授权后续上传。
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                className="mini-btn"
-                onClick={() => setTempTestConfirmOpen(false)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="mini-btn amber"
-                disabled={testing}
-                onClick={() => void executeConnectivityProbe(true)}
-              >
-                仅上传测试图
-              </button>
             </div>
           </div>
         )}

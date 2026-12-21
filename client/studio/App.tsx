@@ -1,5 +1,7 @@
+import { clipboardImageFiles, copyImageUrlToClipboard } from './utils/clipboard.js'
+import type { PromptEnhancePreset } from './types.js'
 import { GridSelection } from './grid-selection.js'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -43,10 +45,10 @@ import {
 import { api, mediaFileUrl, subscribeBoardEvents } from './api.js'
 import { DeleteConfirmModal } from './dock/DeleteConfirmModal.js'
 import { FeatureTourOverlay } from './dock/FeatureTourOverlay.js'
-import { HostConsentModal } from './dock/HostConsentModal.js'
 import { ImageHostModal } from './dock/ImageHostModal.js'
 import { ImageLightboxModal } from './dock/ImageLightboxModal.js'
 import { OnboardingCard } from './dock/OnboardingCard.js'
+import { resolveDockDimensions } from './dock/AspectResolutionPicker.js'
 import { PromptDock, type PendingMentionInsertion } from './dock/PromptDock.js'
 import { StorageSettingsModal } from './dock/StorageSettingsModal.js'
 import {
@@ -60,21 +62,13 @@ import type {
   CanvasNodeData,
   ChatModelItem,
   ConnectedReferenceItem,
-  HostConsentPlanSummary,
   ModelParamProfile,
   StudioStatusResponse,
 } from './types.js'
 
 const NODE_TYPES = { mediaCard: MediaCardNode }
 
-function fileToDataUri(file: File): Promise<string> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const reader = new FileReader()
-    reader.onload = () => resolvePromise(String(reader.result))
-    reader.onerror = () => rejectPromise(new Error('读取本地文件失败'))
-    reader.readAsDataURL(file)
-  })
-}
+
 
 function extractVideoKeyframes(videoUrl: string): Promise<string[]> {
   return new Promise(resolvePromise => {
@@ -210,6 +204,57 @@ interface FloatingTipState {
 }
 
 const TOUR_SEEN_STORAGE_KEY = 'lyrouter_studio_tour_seen_v1'
+const STANDALONE_DRAFT_KEY = 'lyrouter_studio_standalone_draft'
+
+type DockSettings = { params: Record<string, unknown>; extra: string }
+type DraftCatalog = Record<string, DockSettings>
+type DraftModels = Record<'image' | 'edit' | 'video', string>
+type StandaloneDraft = Partial<DockSettings> & {
+  prompt?: string; kind?: 'image' | 'video'; model?: DraftModels; settings?: DraftCatalog
+}
+const DEFAULT_MODELS: DraftModels = {
+  image: 'bytedance/doubao-seedream-5.5', edit: 'bytedance/doubao-seedream-5.5', video: 'qwen/happywan',
+}
+function draftCatalog(draft: StandaloneDraft): DraftCatalog {
+  if (draft.settings && typeof draft.settings === 'object') return draft.settings
+  // Older builds stored a single set of parameters. It belongs to the last active mode only.
+  const kind = draft.kind === 'video' ? 'video' : 'image'
+  const key = kind + ':' + (draft.model?.[kind] || DEFAULT_MODELS[kind])
+  return { [key]: { params: draft.params ?? {}, extra: draft.extra ?? '' } }
+}
+const EMPTY_SETTINGS: DockSettings = { params: {}, extra: '' }
+function useStandaloneFields(draft: StandaloneDraft, key: string) {
+  const [prompt, setPrompt] = useState(draft.prompt ?? '')
+  const [previousPrompt, setPreviousPrompt] = useState<string>()
+  const [settings, setSettings] = useState(() => draftCatalog(draft))
+  const active = settings[key] ?? EMPTY_SETTINGS
+  const setParamValues: React.Dispatch<React.SetStateAction<Record<string, unknown>>> = value => {
+    setSettings(all => {
+      const item = all[key] ?? EMPTY_SETTINGS
+      const params = typeof value === 'function' ? value(item.params) : value
+      return { ...all, [key]: { ...item, params } }
+    })
+  }
+  const setRawExtraJson: React.Dispatch<React.SetStateAction<string>> = value => {
+    setSettings(all => {
+      const item = all[key] ?? EMPTY_SETTINGS
+      const extra = typeof value === 'function' ? value(item.extra) : value
+      return { ...all, [key]: { ...item, extra } }
+    })
+  }
+  return { prompt, setPrompt, previousPrompt, setPreviousPrompt, settings, setSettings,
+    paramValues: active.params, setParamValues, rawExtraJson: active.extra, setRawExtraJson }
+}
+
+// The new-task form stays mounted while inspecting cards. Neither an empty result
+// prompt nor a card's parameters should ever replace an unfinished independent task.
+function useDockFields(initial?: { prompt?: string; params?: Record<string, unknown>; extra?: string }) {
+  const [prompt, setPrompt] = useState(initial?.prompt ?? '')
+  const [previousPrompt, setPreviousPrompt] = useState<string>()
+  const [paramValues, setParamValues] = useState<Record<string, unknown>>(initial?.params ?? {})
+  const [rawExtraJson, setRawExtraJson] = useState(initial?.extra ?? '')
+  return { prompt, setPrompt, previousPrompt, setPreviousPrompt, paramValues, setParamValues, rawExtraJson, setRawExtraJson }
+}
 
 function StudioInner() {
   const { setViewport, screenToFlowPosition } = useReactFlow()
@@ -232,12 +277,68 @@ function StudioInner() {
   const [chatModels, setChatModels] = useState<ChatModelItem[]>([])
   const [onboardingDismissed, setOnboardingDismissed] = useState(false)
   const [newModels, setNewModels] = useState<ModelParamProfile[]>([])
-  const [versionInfo, setVersionInfo] = useState<{
-    currentVersion: string
-    latestVersion: string
-    hasUpdate: boolean
-  } | null>(null)
+  const [versionInfo, setVersionInfo] = useState<Awaited<ReturnType<typeof api.checkPluginVersion>> | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [updateBanner, setUpdateBanner] = useState(false)
+  const [checkingVersion, setCheckingVersion] = useState(false)
+  const [navigationAvailable, setNavigationAvailable] = useState(false)
+  const frameVisible = useRef(window.self === window.top)
+  const versionDelay = useRef(30 * 60_000)
+  const versionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const versionPending = useRef(false)
+  const checkVersion = useCallback(async (force = false) => {
+    if (versionPending.current) return
+    versionPending.current = true
+    setCheckingVersion(true)
+    try {
+      const info = await api.checkPluginVersion(force)
+      setVersionInfo(info)
+      versionDelay.current = info.retryAfterMs
+      if (info.state === 'update' && info.latestVersion && frameVisible.current) {
+        const key = 'lyrouter_studio_notified_version'
+        if (localStorage.getItem(key) !== info.latestVersion) {
+          localStorage.setItem(key, info.latestVersion)
+          setUpdateBanner(true)
+        }
+      } else if (!info.hasUpdate) setUpdateBanner(false)
+    } catch {
+      setVersionInfo(previous => previous ? { ...previous, state: 'unavailable' } : null)
+      versionDelay.current = 60_000
+    } finally {
+      versionPending.current = false
+      setCheckingVersion(false)
+    }
+  }, [])
+  useEffect(() => {
+    const schedule = async (force = false) => {
+      clearTimeout(versionTimer.current)
+      if (frameVisible.current && document.visibilityState !== 'hidden') {
+        await checkVersion(force)
+        clearTimeout(versionTimer.current)
+        versionTimer.current = setTimeout(() => void schedule(), versionDelay.current)
+      }
+    }
+    const onVisibility = () => void schedule()
+    const onOnline = () => void schedule(true)
+    const onHostMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent || event.data?.type !== 'lyrouter:host-state') return
+      frameVisible.current = event.data.visible === true
+      setNavigationAvailable(event.data.canNavigate === true)
+      void schedule()
+    }
+    window.addEventListener('message', onHostMessage)
+    window.addEventListener('focus', onVisibility)
+    window.addEventListener('online', onOnline)
+    document.addEventListener('visibilitychange', onVisibility)
+    void schedule()
+    return () => {
+      clearTimeout(versionTimer.current)
+      window.removeEventListener('message', onHostMessage)
+      window.removeEventListener('focus', onVisibility)
+      window.removeEventListener('online', onOnline)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [checkVersion])
   const [enhanceModelId, setEnhanceModelId] = useState<string>(() => {
     try {
       return localStorage.getItem('lyrouter_studio_enhance_model') || ''
@@ -246,29 +347,70 @@ function StudioInner() {
     }
   })
 
-  // Standalone dock state (when no node is selected)
-  const [standaloneKind, setStandaloneKind] = useState<'image' | 'video'>('image')
-  const [modelByCategory, setModelByCategory] = useState({
-    image: 'bytedance/doubao-seedream-5.5',
-    edit: 'bytedance/doubao-seedream-5.5',
-    video: 'qwen/happywan',
+  const [initialStandaloneDraft] = useState<StandaloneDraft>(() => {
+    try { return JSON.parse(localStorage.getItem(STANDALONE_DRAFT_KEY) || '{}') ?? {} }
+    catch { return {} }
   })
+  const [standaloneKind, setStandaloneKind] = useState<'image' | 'video'>(initialStandaloneDraft.kind === 'video' ? 'video' : 'image')
+  const [modelByCategory, setModelByCategory] = useState<DraftModels>(() => ({ ...DEFAULT_MODELS, ...initialStandaloneDraft.model }))
   const [dockModelOverride, setDockModelOverride] = useState<string | undefined>()
-  const [prompt, setPrompt] = useState('')
+  const [dockTarget, setDockTarget] = useState<{ id: string; asset: boolean }>()
+  const activeNodeId = dockTarget?.id
+  const standalone = useStandaloneFields(initialStandaloneDraft, standaloneKind + ':' + modelByCategory[standaloneKind])
+  const card = useDockFields()
+  // An uploaded file or a captured frame is a selection, not a generator.
+  const editingCard = dockTarget && !dockTarget.asset
+  const { prompt, setPrompt, previousPrompt, setPreviousPrompt, paramValues, setParamValues, rawExtraJson, setRawExtraJson } =
+    editingCard ? card : standalone
   const latestPromptRef = useRef('')
   latestPromptRef.current = prompt
-  const [previousPrompt, setPreviousPrompt] = useState<string | undefined>()
   const [enhancing, setEnhancing] = useState(false)
-  const [paramValues, setParamValues] = useState<Record<string, unknown>>({})
-  const [rawExtraJson, setRawExtraJson] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const submittingLockRef = useRef(false)
   const [justSubmitted, setJustSubmitted] = useState(false)
   const justSubmittedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [lightboxState, setLightboxState] = useState<{ nodeId: string; index: number } | null>(null)
 
+  // A restored sidebar can accept input before Harness first reports visibility.
+  // Commit edits before the next host event, but never publish an inactive frame's
+  // initial state or a model refresh that only replaced the object identity.
+  const lastDraft = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => {
+    try {
+      const serialized = JSON.stringify({
+        kind: standaloneKind, prompt: standalone.prompt, settings: standalone.settings,
+        model: modelByCategory,
+      })
+      const previous = lastDraft.current
+      lastDraft.current = serialized
+      if (previous === undefined || previous === serialized) return
+      localStorage.setItem(STANDALONE_DRAFT_KEY, serialized)
+    } catch { /* Local storage may be unavailable. */ }
+  }, [standaloneKind, standalone.prompt, standalone.settings, modelByCategory])
+  useEffect(() => {
+    let visible = window.self === window.top
+    const restore = (event: MessageEvent) => {
+      if (event.source !== window.parent || event.data?.type !== 'lyrouter:host-state') return
+      const wasVisible = visible
+      visible = event.data.visible === true
+      if (!visible || wasVisible) return
+      try {
+        const serialized = localStorage.getItem(STANDALONE_DRAFT_KEY)
+        if (!serialized || serialized === lastDraft.current) return
+        const draft = JSON.parse(serialized)
+        lastDraft.current = serialized
+        standalone.setPreviousPrompt(undefined)
+        if (typeof draft.prompt === 'string') standalone.setPrompt(draft.prompt)
+        if (draft.kind === 'image' || draft.kind === 'video') setStandaloneKind(draft.kind)
+        standalone.setSettings(draftCatalog(draft))
+        setModelByCategory({ ...DEFAULT_MODELS, ...draft.model })
+      } catch { /* Ignore malformed draft storage. */ }
+    }
+    window.addEventListener('message', restore)
+    return () => window.removeEventListener('message', restore)
+  }, [])
+
   // Graph & wiring interactive state
-  const [activeNodeId, setActiveNodeId] = useState<string | undefined>()
   const activeNodeIdRef = useRef<string | undefined>(undefined)
   activeNodeIdRef.current = activeNodeId
   const [edgeRecords, setEdgeRecords] = useState<CanvasEdgeData[]>([])
@@ -296,7 +438,6 @@ function StudioInner() {
   const tipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [hostModalOpen, setHostModalOpen] = useState(false)
   const [hostModalLocalPaths, setHostModalLocalPaths] = useState<string[] | undefined>()
-  const [consentPlan, setConsentPlan] = useState<HostConsentPlanSummary | null>(null)
   const [storageModalOpen, setStorageModalOpen] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [fsMode, setFsMode] = useState<'none' | 'host' | 'native'>('none')
@@ -310,7 +451,6 @@ function StudioInner() {
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<MediaFlowNodeData>>([])
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge>([])
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null)
-  const positionSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -411,6 +551,7 @@ function StudioInner() {
       setFsMode(active ? 'native' : 'none')
     }
     const onParentMessage = (ev: MessageEvent) => {
+      if (ev.source !== window.parent) return
       const data = ev.data as { type?: string; fullscreen?: boolean } | null
       if (!data) return
       if (data.type === 'lyrouter:fullscreen-state') {
@@ -496,7 +637,7 @@ function StudioInner() {
 
   const handleToggleFullscreen = useCallback(async () => {
     // 1. Direct same-origin trigger of DeepSeek Harness's native `[data-sidebar-right-mode]` button
-    if (window.self !== window.top) {
+    if (window.self !== window.top && new URLSearchParams(window.location.search).get('mode') !== 'main') {
       const host = getDshHostFullscreenControls()
       if (host?.modeBtn) {
         host.modeBtn.click()
@@ -642,20 +783,31 @@ function StudioInner() {
     [showToast],
   )
 
-  const refreshStatusAndModels = useCallback(async () => {
+  const catalogRequest = useRef(0)
+  const [catalogState, setCatalogState] = useState<'loading' | 'ready' | 'error' | 'unconfigured'>('loading')
+  const refreshStatusAndModels = useCallback(async (force = false) => {
+    const request = ++catalogRequest.current
+    setCatalogState('loading')
     try {
       const st = await api.getStatus()
+      if (request !== catalogRequest.current) return
       setStatus(st)
       setModelByCategory(prev => ({
         image: prev.image || st.defaults.defaultImageModel,
         edit: prev.edit || st.defaults.defaultEditModel,
         video: prev.video || st.defaults.defaultVideoModel,
       }))
-      if (st.credential.configured) {
+      if (!st.credential.configured) {
+        setModels([])
+        setChatModels([])
+        setCatalogState('unconfigured')
+      } else {
         const [m, cm] = await Promise.all([
-          api.getModels(),
+          api.getModels(force),
           api.getChatModels().catch(() => ({ count: 0, models: [] as ChatModelItem[] })),
         ])
+        if (request !== catalogRequest.current) return
+        setCatalogState('ready')
         setModels(m.models)
         setChatModels(cm.models)
         // Detect newly added LYRouter media models since last visit
@@ -686,13 +838,26 @@ function StudioInner() {
         }
       }
     } catch (err) {
+      if (request !== catalogRequest.current) return
+      setCatalogState('error')
       showToast(`加载状态失败: ${err instanceof Error ? err.message : String(err)}`)
     }
   }, [showToast])
 
-  // Select a node and hydrate its prompt / model / params into the inspector dock
-  const focusNodeInDock = useCallback((node?: CanvasNodeData) => {
-    setPreviousPrompt(undefined)
+  // Only an explicit continuation (e.g. adding a reference) carries custom JSON
+  // into a new card. Merely inspecting a result must not change either request.
+  const cardExtras = useRef(new Map<string, string>())
+  const comparisonSettings = useRef(new Map<string, { model: string; params: Record<string, unknown> }>())
+  const clearCardDraft = useCallback((id: string, acceptedPrompt?: string) => {
+    const key = 'lyrouter_draft_' + id
+    const saved = localStorage.getItem(key)
+    if (acceptedPrompt !== undefined && saved !== null && saved !== acceptedPrompt) return
+    localStorage.removeItem(key)
+    comparisonSettings.current.delete(id)
+    cardExtras.current.delete(id)
+    nodePromptByIdRef.current.delete(id)
+  }, [])
+  const focusNodeInDock = useCallback((node?: CanvasNodeData, inheritedExtra?: string) => {
     setDockModelOverride(undefined)
     if (justSubmittedTimerRef.current) {
       clearTimeout(justSubmittedTimerRef.current)
@@ -701,25 +866,27 @@ function StudioInner() {
     setJustSubmitted(false)
     if (!node) {
       activeNodeIdRef.current = undefined
-      setActiveNodeId(undefined)
+      setDockTarget(undefined)
       setRfNodes(prev => prev.map(n => (n.selected ? { ...n, selected: false } : n)))
       return
     }
-    // Pure uploaded raw asset cards keep their own display, only hydrate prompt/params for generator cards
+    const asset = node.source === 'upload' || node.source === 'frame-capture'
     activeNodeIdRef.current = node.id
-    setActiveNodeId(node.id)
+    setDockTarget({ id: node.id, asset })
     setDockCollapsed(false)
-    if (node.source !== 'upload' && node.source !== 'frame-capture') {
+    if (!asset) {
       const hydratedPrompt = inFlightConnectNodesRef.current.has(node.id)
-        ? (nodePromptByIdRef.current.get(node.id) ?? (node.prompt || ''))
-        : (node.prompt || '')
+        ? (localStorage.getItem('lyrouter_draft_' + node.id) ?? nodePromptByIdRef.current.get(node.id) ?? (node.prompt || ''))
+        : (localStorage.getItem('lyrouter_draft_' + node.id) ?? node.prompt ?? '')
       latestPromptRef.current = hydratedPrompt
-      setPrompt(hydratedPrompt)
+      card.setPrompt(hydratedPrompt)
+      card.setPreviousPrompt(undefined)
       nodePromptByIdRef.current.set(node.id, hydratedPrompt)
-      setParamValues(node.params ?? {})
-    } else {
-      latestPromptRef.current = ''
-      setPrompt('')
+      const comparison = comparisonSettings.current.get(node.id)
+      if (comparison) setDockModelOverride(comparison.model)
+      card.setParamValues(comparison?.params ?? node.params ?? {})
+      if (inheritedExtra) cardExtras.current.set(node.id, inheritedExtra)
+      card.setRawExtraJson(cardExtras.current.get(node.id) ?? '')
     }
     setRfNodes(prev => {
       const exists = prev.some(n => n.id === node.id)
@@ -728,6 +895,7 @@ function StudioInner() {
     })
   }, [setRfNodes])
 
+  const recoveringVideos = useRef(new Set<string>())
   const handlersRef = useRef<MediaCardHandlers>({
     onSpawnDownstream: () => {},
     onOpenSpawnMenu: () => {},
@@ -737,9 +905,11 @@ function StudioInner() {
     onCancel: () => {},
     onDelete: () => {},
     onOpenImageHostForNode: () => {},
-    onRetryWithFreeTempHost: () => {},
     onRetryVideoDownload: () => {},
     onPreviewImage: () => {},
+    onCopyImage: () => {},
+    onRetryNode: () => {},
+    onUpscale: () => {},
   })
 
   const toFlowNode = useCallback(
@@ -761,9 +931,11 @@ function StudioInner() {
           onCancel: id => handlersRef.current.onCancel(id),
           onDelete: id => handlersRef.current.onDelete(id),
           onOpenImageHostForNode: n => handlersRef.current.onOpenImageHostForNode(n),
-          onRetryWithFreeTempHost: n => handlersRef.current.onRetryWithFreeTempHost(n),
           onRetryVideoDownload: n => handlersRef.current.onRetryVideoDownload(n),
           onPreviewImage: (n, idx) => handlersRef.current.onPreviewImage(n, idx),
+          onCopyImage: (n, idx) => handlersRef.current.onCopyImage(n, idx),
+          onRetryNode: n => handlersRef.current.onRetryNode(n),
+          onUpscale: n => handlersRef.current.onUpscale(n),
         },
       },
     }),
@@ -810,41 +982,10 @@ function StudioInner() {
         flowPos: undefined,
       })
     },
-    onSpawnDownstream: async (sourceNode, targetKind) => {
-      try {
-        const confirmedIdx = await resolveConfirmedSourceIndex(
-          sourceNode.id,
-          sourceNode.selectedIndex ?? 0,
-        )
-        if (confirmedIdx === null) return
-        const role: CanvasEdgeRole =
-          sourceNode.kind === 'video'
-            ? 'video_reference'
-            : targetKind === 'video'
-              ? 'first_frame'
-              : 'edit_source'
-        const res = await api.createDraftNode({
-          kind: targetKind,
-          connectFrom: [
-            {
-              sourceNodeId: sourceNode.id,
-              role,
-              sourceIndex: confirmedIdx,
-            },
-          ],
-        })
-        focusNodeInDock(res.node)
-        showToast(
-          sourceNode.kind === 'video'
-            ? '已新建视频节点并连入「参考视频」，输入提示词即可衍生视频'
-            : targetKind === 'video'
-              ? '已新建视频节点并自动连入「首帧」，输入提示词或点 AI 润色即可生成'
-              : '已新建图片创作节点并连入源图，输入修改指令即可生成',
-        )
-      } catch (err) {
-        showToast(`新建节点失败: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    },
+    onSpawnDownstream: (sourceNode, targetKind) => void spawnFromImageOrVideo(sourceNode, targetKind),
+    onCopyImage: (node, index) => void handleCopyImage(node, index),
+    onUpscale: node => void spawnFromImageOrVideo(node, 'image', { upscale: true }),
+    onRetryNode: node => void handleRetryNode(node),
     onSelectGridImage: (nodeId, index) =>
       gridSelection.current.select(
         nodeId,
@@ -885,7 +1026,7 @@ function StudioInner() {
       }
     },
     onCopyPathForAgent: async node => {
-      const target = node.relativePath || node.filePath || ''
+      const target = node.filePath || node.relativePath || ''
       if (!target) return
       try {
         await navigator.clipboard.writeText(target)
@@ -907,28 +1048,12 @@ function StudioInner() {
       }
     },
     onOpenImageHostForNode: node => {
-      setConsentPlan(null)
       setHostModalLocalPaths(node.missingHostLocalPaths)
       setHostModalOpen(true)
     },
-    onRetryWithFreeTempHost: async node => {
-      try {
-        if (node.errorCode === 'IMAGE_HOST_CONSENT_REQUIRED') {
-          const existing = await api.getNodeHostPlan(node.id).catch(() => null)
-          if (existing?.plan) {
-            setHostModalOpen(false)
-            setConsentPlan(existing.plan)
-            return
-          }
-        }
-        // Triggers server-side plan calculation ONLY (0 bytes uploaded until user explicitly approves in HostConsentModal!)
-        await api.runNode(node.id, { requestTempHostConsent: true })
-        showToast('正在计算本次待上传文件清单，请确认后上传')
-      } catch (err) {
-        showToast(`获取上传计划失败: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    },
     onRetryVideoDownload: async node => {
+      if (recoveringVideos.current.has(node.id)) return
+      recoveringVideos.current.add(node.id)
       try {
         await api.retryVideoDownload(node.id)
         showToast(
@@ -938,6 +1063,8 @@ function StudioInner() {
         )
       } catch (err) {
         showToast(`继续获取视频失败: ${err instanceof Error ? err.message : String(err)}`)
+      } finally {
+        recoveringVideos.current.delete(node.id)
       }
     },
     onPreviewImage: (node, index = 0) => {
@@ -948,12 +1075,6 @@ function StudioInner() {
 
   useEffect(() => {
     void refreshStatusAndModels()
-    void api
-      .checkPluginVersion()
-      .then(info => {
-        if (info?.hasUpdate) setVersionInfo(info)
-      })
-      .catch(() => undefined)
     const hasOverlappingNodes = (nodes: CanvasNodeData[]): boolean => {
       for (let i = 0; i < nodes.length; i++) {
         for (let j = i + 1; j < nodes.length; j++) {
@@ -971,15 +1092,24 @@ function StudioInner() {
     }
 
     const unsub = subscribeBoardEvents(ev => {
-      if (ev.type === 'board:sync') {
+      if (ev.type === 'board:warning') {
+        showToast(ev.message)
+      } else if (ev.type === 'board:sync') {
         knownNodeIdsRef.current = new Set(ev.board.nodes.map(n => n.id))
+        for (const id of nodePromptByIdRef.current.keys()) {
+          if (!knownNodeIdsRef.current.has(id)) clearCardDraft(id)
+        }
+        if (activeNodeIdRef.current && !knownNodeIdsRef.current.has(activeNodeIdRef.current)) {
+          focusNodeInDock()
+        }
         setRfNodes(ev.board.nodes.map(n => toFlowNode(n)))
         setEdgeRecords(ev.board.edges)
         setRfEdges(ev.board.edges.map(toFlowEdge))
 
         if (ev.board.nodes.length > 0) {
-          if (!hasAutoRelayoutCheckedRef.current && hasOverlappingNodes(ev.board.nodes)) {
+          if (!hasAutoRelayoutCheckedRef.current && !sessionStorage.getItem('lyrouter_initial_layout_checked') && hasOverlappingNodes(ev.board.nodes)) {
             hasAutoRelayoutCheckedRef.current = true
+            sessionStorage.setItem('lyrouter_initial_layout_checked', '1')
             hasInitialFitRef.current = true
             void api
               .relayoutBoard()
@@ -997,6 +1127,7 @@ function StudioInner() {
               })
           } else if (!hasInitialFitRef.current) {
             hasAutoRelayoutCheckedRef.current = true
+            sessionStorage.setItem('lyrouter_initial_layout_checked', '1')
             hasInitialFitRef.current = true
             requestAnimationFrame(() => {
               requestAnimationFrame(() => {
@@ -1012,6 +1143,7 @@ function StudioInner() {
           const isFocused = activeNodeIdRef.current === ev.node.id
           const existing = prev.find(n => n.id === ev.node.id)
           if (existing) {
+            // Progress and completion describe the submitted version, never the local comparison draft.
             return prev.map(n =>
               n.id === ev.node.id
                 ? {
@@ -1035,23 +1167,14 @@ function StudioInner() {
                 : '生成了新图片'
           showToast(`✨ 左侧对话${actionLabel}，已实时同步到画布`)
         }
-        if (ev.node.status === 'failed' && ev.node.errorCode === 'IMAGE_HOST_CONSENT_REQUIRED') {
-          void api
-            .getNodeHostPlan(ev.node.id)
-            .then(res => {
-              if (res?.plan) {
-                setHostModalOpen(false)
-                setConsentPlan(res.plan)
-              }
-            })
-            .catch(() => undefined)
-        } else if (ev.node.status === 'failed' && ev.node.errorCode === 'IMAGE_HOST_REQUIRED') {
-          setConsentPlan(null)
+        if (ev.node.status === 'failed' && ev.node.errorCode === 'IMAGE_HOST_REQUIRED') {
           setHostModalLocalPaths(ev.node.missingHostLocalPaths)
           setHostModalOpen(true)
         }
       } else if (ev.type === 'node:delete') {
         knownNodeIdsRef.current.delete(ev.nodeId)
+        clearCardDraft(ev.nodeId)
+        if (activeNodeIdRef.current === ev.nodeId) focusNodeInDock()
         setRfNodes(prev => prev.filter(n => n.id !== ev.nodeId))
       } else if (ev.type === 'edge:upsert') {
         setEdgeRecords(prev => upsertEdgeInPlace(prev, ev.edge))
@@ -1064,7 +1187,7 @@ function StudioInner() {
       }
     })
     return unsub
-  }, [refreshStatusAndModels, setRfEdges, setRfNodes, showToast, toFlowEdge, toFlowNode])
+  }, [clearCardDraft, focusNodeInDock, refreshStatusAndModels, setRfEdges, setRfNodes, showToast, toFlowEdge, toFlowNode])
 
   const nodesById = useMemo(() => {
     const map = new Map<string, CanvasNodeData>()
@@ -1153,28 +1276,45 @@ function StudioInner() {
         : 'image'
     : standaloneKind
 
+  const recoveryLabel = inspectorNode?.status === 'failed' && inspectorNode.kind === 'video' && inspectorNode.taskId
+    ? inspectorNode.errorCode === 'VIDEO_POLL_FAILED' ? '继续查询'
+      : inspectorNode.errorCode === 'VIDEO_DOWNLOAD_FAILED' ? '重新下载' : undefined
+    : undefined
+
   const isLockedGeneratedNode =
+    Boolean(recoveryLabel) ||
     inspectorNode?.status === 'completed' ||
     inspectorNode?.status === 'running' ||
     inspectorNode?.status === 'pending'
   isLockedGeneratedNodeRef.current = isLockedGeneratedNode
 
-  const currentModelId = useMemo(() => {
-    if (dockModelOverride) {
-      const overrideMatch = models.find(
-        m => m.id === dockModelOverride && m.categories.includes(effectiveCategory),
-      )
-      if (overrideMatch) return overrideMatch.id
+  // Never silently map a missing paid model to a different item in the catalog.
+  const currentModelId = dockModelOverride || inspectorNode?.model || modelByCategory[effectiveCategory]
+  const currentModel = models.find(m => m.id === currentModelId && m.categories.includes(effectiveCategory))
+  const canUpscale = connectedRefs.some(ref =>
+    ref.sourceNode.kind === 'image' && ref.role !== 'mask' && ref.previewFilePath)
+
+  // Keep local changes on a result separate from the actual submitted parameters.
+  useLayoutEffect(() => {
+    if (!inspectorNode || !isLockedGeneratedNode) return
+    if (dockModelOverride || JSON.stringify(paramValues) !== JSON.stringify(inspectorNode.params)) {
+      comparisonSettings.current.set(inspectorNode.id, { model: currentModelId, params: paramValues })
+    } else {
+      comparisonSettings.current.delete(inspectorNode.id)
     }
-    if (inspectorNode?.model) {
-      // Ensure model is valid for current category (e.g. if user wired an image into a seedream-5.5 draft node, switch to edit model)
-      const matching = models.find(
-        m => m.id === inspectorNode.model && m.categories.includes(effectiveCategory),
-      )
-      if (matching) return matching.id
+  }, [inspectorNode, isLockedGeneratedNode, dockModelOverride, currentModelId, paramValues])
+
+  // Removing the last reference must not leave a hidden UPSCALE in a draft or the next new task.
+  // Never patch a result card (or an earlier failed request) just because it was selected.
+  useEffect(() => {
+    if (paramValues.task !== 'UPSCALE' || canUpscale) return
+    const { task: _task, ...regular } = paramValues
+    setParamValues(regular)
+    if (inspectorNode?.status === 'draft') {
+      void api.patchNode(inspectorNode.id, { params: regular })
+        .catch(() => showToast('常规生成设置未能保存到草稿，请检查连接'))
     }
-    return modelByCategory[effectiveCategory]
-  }, [dockModelOverride, effectiveCategory, inspectorNode, modelByCategory, models])
+  }, [canUpscale, inspectorNode?.id, inspectorNode?.status, paramValues, showToast])
 
   const isDuplicateRunningSubmit = useMemo(() => {
     if (!inspectorNode) return false
@@ -1269,9 +1409,8 @@ function StudioInner() {
   )
 
   const focusAndFrameSubmittedNode = useCallback(
-    (targetNode: CanvasNodeData, parentNodeIds: string[] = []) => {
+    (targetNode: CanvasNodeData, parentNodeIds: string[] = [], inheritedExtra?: string) => {
       knownNodeIdsRef.current.add(targetNode.id)
-      activeNodeIdRef.current = targetNode.id
       setRfNodes(prev => {
         const exists = prev.some(n => n.id === targetNode.id)
         if (exists) {
@@ -1303,7 +1442,7 @@ function StudioInner() {
           toFlowNode(targetNode, isLinkTargetMode, true),
         ]
       })
-      focusNodeInDock(targetNode)
+      focusNodeInDock(targetNode, inheritedExtra)
 
       // Include immediate connected upstream reference cards if reasonably nearby so wire context stays visible
       const framingNodes: CanvasNodeData[] = [targetNode]
@@ -1429,33 +1568,90 @@ function StudioInner() {
     [screenToFlowPosition],
   )
 
-  const handleSpawnFromMenu = async (kind: 'image' | 'video', role: CanvasEdgeRole) => {
-    if (!spawnMenu) return
-    const { sourceNodeId, flowPos } = spawnMenu
-    setSpawnMenu(null)
+  const mediaOutputPath = (node: CanvasNodeData, index: number) =>
+    node.filePaths?.length ? node.filePaths[index] : index === 0 ? node.filePath : undefined
+
+  const handleCopyImage = async (node: CanvasNodeData, index: number) => {
     try {
-      const srcNode = nodesById.get(sourceNodeId)
-      const confirmedIdx = await resolveConfirmedSourceIndex(
-        sourceNodeId,
-        srcNode?.selectedIndex ?? 0,
-      )
-      if (confirmedIdx === null) return
-      const res = await api.createDraftNode({
+      const path = mediaOutputPath(node, index)
+      if (!path) throw new Error('该子图文件不可用')
+      await copyImageUrlToClipboard(mediaFileUrl(path))
+      showToast('📋 图片已复制到剪贴板')
+    } catch (err) {
+      showToast(`复制图片失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  // A draft response can reach the dock before the edge events. Install its wires before
+  // focusing it so a valid UPSCALE never looks like an unconnected text-to-image draft.
+  const adoptDraftEdges = (edges: CanvasEdgeData[]) => {
+    const next = edges.reduce(upsertEdgeInPlace<CanvasEdgeData>, edgeRecordsRef.current)
+    edgeRecordsRef.current = next
+    setEdgeRecords(prev => edges.reduce(upsertEdgeInPlace<CanvasEdgeData>, prev))
+    setRfEdges(prev => edges.reduce((all, edge) => upsertEdgeInPlace(all, toFlowEdge(edge)), prev))
+    return next
+  }
+
+  const retryingNodes = useRef(new Set<string>())
+  const handleRetryNode = async (node: CanvasNodeData) => {
+    if (retryingNodes.current.has(node.id)) return
+    if (catalogState !== 'ready' || !models.some(m => m.id === node.model)) {
+      showToast('原模型不可用，请检查模型列表并重新选择')
+      return
+    }
+    if (node.params.task === 'UPSCALE' && !edgeRecordsRef.current.some(edge => {
+      if (edge.target !== node.id || edge.role === 'mask') return false
+      const source = nodesByIdRef.current.get(edge.source)
+      return source?.kind === 'image' && mediaOutputPath(source, edge.sourceIndex ?? source.selectedIndex ?? 0)
+    })) {
+      showToast('高清超分需要先添加参考图')
+      return
+    }
+    retryingNodes.current.add(node.id)
+    try {
+      const started = await api.runNode(node.id, { prompt: node.prompt, model: node.model, params: node.params })
+      clearCardDraft(node.id, node.prompt)
+      focusAndFrameSubmittedNode(started.node, edgeRecordsRef.current.filter(e => e.target === node.id).map(e => e.source))
+      showToast('已按原参数重新提交生成')
+    } catch (err) {
+      showToast(`提交失败: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      retryingNodes.current.delete(node.id)
+    }
+  }
+
+  const spawnFromImageOrVideo = async (
+    source: CanvasNodeData,
+    kind: 'image' | 'video',
+    options: { index?: number; prompt?: string; upscale?: boolean; position?: { x: number; y: number }; role?: CanvasEdgeRole } = {},
+  ) => {
+    try {
+      const index = options.index ?? await resolveConfirmedSourceIndex(source.id, source.selectedIndex ?? 0)
+      if (index === null || !mediaOutputPath(source, index)) return
+      const role = options.role ?? (source.kind === 'video' ? 'video_reference' : kind === 'video' ? 'first_frame' : 'edit_source')
+      const result = await api.createDraftNode({
         kind,
-        position: flowPos,
-        connectFrom: [
-          {
-            sourceNodeId,
-            role,
-            sourceIndex: confirmedIdx,
-          },
-        ],
+        position: options.position,
+        prompt: options.prompt,
+        ...(options.upscale ? { model: 'google/gemini-nano-banana-3', params: { task: 'UPSCALE', size: '4K' } } : {}),
+        connectFrom: [{ sourceNodeId: source.id, role, sourceIndex: index }],
       })
-      focusNodeInDock(res.node)
-      showToast('已创建创作节点并连好参考线，输入提示词或点「✨ AI 润色」即可生成')
+      adoptDraftEdges(result.edges)
+      focusAndFrameSubmittedNode(result.node, [source.id])
+      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.dock-textarea')?.focus())
+      showToast(options.upscale ? '已创建 4K 超分草稿，可直接生成或切换 8K' : '已创建创作节点并连好参考线')
+      return result.node
     } catch (err) {
       showToast(`创建节点失败: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  const handleSpawnFromMenu = async (kind: 'image' | 'video', role: CanvasEdgeRole, upscale = false) => {
+    if (!spawnMenu) return
+    const source = nodesById.get(spawnMenu.sourceNodeId)
+    const position = spawnMenu.flowPos
+    setSpawnMenu(null)
+    if (source) await spawnFromImageOrVideo(source, kind, { role, position, upscale })
   }
 
   // Batch connect multiple selected nodes (images & videos) into a brand-new node
@@ -1604,19 +1800,16 @@ function StudioInner() {
     (_ev: unknown, _node: Node<MediaFlowNodeData>, allDragged: Node<MediaFlowNodeData>[]) => {
       const positions: Record<string, { x: number; y: number }> = {}
       for (const n of allDragged) positions[n.id] = n.position
-      if (positionSaveTimer.current) clearTimeout(positionSaveTimer.current)
-      positionSaveTimer.current = setTimeout(() => {
-        void api.savePositions(positions)
-      }, 250)
+      void api.savePositions(positions)
     },
     [],
   )
 
   const handleUploadFileToCanvas = async (file: File) => {
     try {
-      const dataUri = await fileToDataUri(file)
-      await api.uploadMedia({ dataUri, fileName: file.name, source: 'upload' })
+      const result = await api.uploadLocalFile(file)
       showToast(`已上传素材：${file.name}（按住卡片右侧 (+) 即可拉线引用）`)
+      return result.node
     } catch (err) {
       showToast(`上传失败: ${err instanceof Error ? err.message : String(err)}`)
     }
@@ -1626,8 +1819,10 @@ function StudioInner() {
   const handleConnectCanvasImageToDock = (
     srcNode: CanvasNodeData,
     mentionInsertion?: PendingMentionInsertion,
-  ): Promise<{ ok: boolean; indexNumber?: number }> => {
+  ): Promise<{ ok: boolean; indexNumber?: number; targetId?: string }> => {
     // Synchronously capture target node & its own prompt snapshot BEFORE any await or card switch!
+    // A selected raw asset still displays the standalone form.
+    if (activeNodeIdRef.current && !inspectorNodeRef.current && dockTarget?.asset) focusNodeInDock()
     const enqueuedTargetNode = inspectorNodeRef.current
     const enqueuedLocked = isLockedGeneratedNodeRef.current
     const enqueuedTargetId = enqueuedTargetNode?.id
@@ -1699,6 +1894,15 @@ function StudioInner() {
       return remapped
     }
 
+    // A numbered mention only makes sense on the card that owns its edge.
+    // Keep any text typed during the connection, even if the user switched cards.
+    const undoStandaloneMention = () => {
+      if (!mentionInsertion) return
+      standalone.setPrompt(text => text.startsWith(mentionInsertion.optimisticPrompt)
+        ? mentionInsertion.prevPrompt + text.slice(mentionInsertion.optimisticPrompt.length)
+        : text)
+    }
+
     const rollbackMentionInsertion = (targetNodeId?: string) => {
       if (!mentionInsertion) return
       const isStillFocusedOnTarget = targetNodeId
@@ -1723,14 +1927,15 @@ function StudioInner() {
             ),
           )
         }
+        if (!targetNodeId) undoStandaloneMention()
         if (isStillFocusedOnTarget) {
           latestPromptRef.current = restored
-          setPrompt(restored)
+          if (targetNodeId) card.setPrompt(restored)
         }
       }
     }
 
-    const runStep = async (): Promise<{ ok: boolean; indexNumber?: number }> => {
+    const runStep = async (): Promise<{ ok: boolean; indexNumber?: number; targetId?: string }> => {
       // Keep the originally enqueued target node; only adopt a newly created draft from an earlier queued
       // standalone pick if we started in standalone mode (`!enqueuedTargetNode`) and haven't switched away.
       const curInspector =
@@ -1787,11 +1992,11 @@ function StudioInner() {
           // Only sync the live dock textarea if this target node is still focused
           if (activeNodeIdRef.current === startedTargetId) {
             latestPromptRef.current = finalPrompt
-            setPrompt(finalPrompt)
+            card.setPrompt(finalPrompt)
           }
           await api.patchNode(curInspector.id, { prompt: finalPrompt })
           showToast('已连线添加参考素材')
-          return { ok: true, indexNumber: assignedIndex }
+          return { ok: true, indexNumber: assignedIndex, targetId: curInspector.id }
         } else if (curInspector && curLocked) {
           // Completed/running card is selected -> preserve it untouched and fork a new wired draft node!
           const oldOrderedEdges = orderEdgesForNode(
@@ -1816,17 +2021,7 @@ function StudioInner() {
             params: paramValues,
             connectFrom: nextConnect,
           })
-          let nextEdges = edgeRecordsRef.current
-          for (const edge of res.edges) {
-            nextEdges = upsertEdgeInPlace(nextEdges, edge)
-          }
-          edgeRecordsRef.current = nextEdges
-          setEdgeRecords(nextEdges)
-          setRfEdges(prev => {
-            let acc = prev
-            for (const edge of res.edges) acc = upsertEdgeInPlace(acc, toFlowEdge(edge))
-            return acc
-          })
+          const nextEdges = adoptDraftEdges(res.edges)
           const newOrderedEdges = orderEdgesForNode(
             res.node.kind,
             nextEdges.filter(e => e.target === res.node.id),
@@ -1877,13 +2072,14 @@ function StudioInner() {
             focusAndFrameSubmittedNode(
               hydratedNode,
               nextConnect.map(c => c.sourceNodeId),
+              rawExtraJson,
             )
           }
           if (finalPrompt !== res.node.prompt) {
             await api.patchNode(res.node.id, { prompt: finalPrompt })
           }
           showToast('已保留原卡片并新建对比创作节点连入参考素材')
-          return { ok: true, indexNumber: assignedIndex }
+          return { ok: true, indexNumber: assignedIndex, targetId: res.node.id }
         } else {
           // Standalone dock had no node yet -> create a wired draft node preserving exact resolved prompt & params!
           const initialFinalPrompt = resolveFinalPromptAfterReorder({
@@ -1894,21 +2090,12 @@ function StudioInner() {
           })
           const res = await api.createDraftNode({
             kind: standaloneKind,
+            model: currentModelId,
             prompt: initialFinalPrompt,
             params: paramValues,
             connectFrom: [{ sourceNodeId: srcNode.id, sourceIndex: confirmedSrcIdx }],
           })
-          let nextEdges = edgeRecordsRef.current
-          for (const edge of res.edges) {
-            nextEdges = upsertEdgeInPlace(nextEdges, edge)
-          }
-          edgeRecordsRef.current = nextEdges
-          setEdgeRecords(nextEdges)
-          setRfEdges(prev => {
-            let acc = prev
-            for (const edge of res.edges) acc = upsertEdgeInPlace(acc, toFlowEdge(edge))
-            return acc
-          })
+          adoptDraftEdges(res.edges)
           const finalPrompt = resolveFinalPromptAfterReorder({
             targetNodeId: undefined,
             oldOrderedEdges: [],
@@ -1937,17 +2124,18 @@ function StudioInner() {
                   toFlowNode(hydratedNode, false, stillStandalone),
                 ],
           )
+          undoStandaloneMention()
           if (stillStandalone) {
             latestPromptRef.current = finalPrompt
             inspectorNodeRef.current = hydratedNode
             isLockedGeneratedNodeRef.current = false
-            focusNodeInDock(hydratedNode)
+            focusNodeInDock(hydratedNode, rawExtraJson)
           }
           if (finalPrompt !== res.node.prompt) {
             await api.patchNode(res.node.id, { prompt: finalPrompt })
           }
           showToast('已新建创作节点并自动连入参考素材')
-          return { ok: true, indexNumber: 1 }
+          return { ok: true, indexNumber: 1, targetId: res.node.id }
         }
       } catch (err) {
         rollbackMentionInsertion(startedTargetId)
@@ -1969,17 +2157,69 @@ function StudioInner() {
   }
 
   const handleUploadLocalToDock = async (file: File) => {
+    const origin = activeNodeIdRef.current
     try {
-      const dataUri = await fileToDataUri(file)
-      const uploaded = await api.uploadMedia({ dataUri, fileName: file.name, source: 'upload' })
-      await handleConnectCanvasImageToDock(uploaded.node)
+      const uploaded = await api.uploadLocalFile(file)
+      if (activeNodeIdRef.current !== origin) {
+        showToast('图片已上传到画布，创作目标已切换，请选择需要挂载的素材')
+        return { ok: false, targetId: undefined }
+      }
+      return await handleConnectCanvasImageToDock(uploaded.node)
     } catch (err) {
       showToast(`上传失败: ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, targetId: undefined }
     }
   }
 
+  const pasteImagesToDock = async (files: File[]) => {
+    let count = 0
+    let intendedTarget = activeNodeIdRef.current
+    for (const file of files) {
+      if (activeNodeIdRef.current !== intendedTarget) break
+      const result = await handleUploadLocalToDock(file)
+      if (result.ok) {
+        count++
+        intendedTarget = result.targetId
+      }
+    }
+    if (count) showToast(`📋 已从剪贴板粘贴图片并挂载为参考素材（${count}/${files.length}）`)
+  }
+
+  useEffect(() => {
+    const onPaste = async (event: ClipboardEvent) => {
+      if (event.defaultPrevented || apiKeyModalOpen || storageModalOpen || hostModalOpen ||
+          deleteModal || lightboxState || updateModalOpen || tourOpen || (status && !status.credential.configured && !onboardingDismissed)) return
+      const target = document.activeElement
+      if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return
+      const files = clipboardImageFiles(event.clipboardData)
+      if (!files.length) return
+      event.preventDefault()
+      const imported: CanvasNodeData[] = []
+      for (const file of files) {
+        const node = await handleUploadFileToCanvas(file)
+        if (node) imported.push(node)
+      }
+      if (imported.length) {
+        fitToSafeViewportRef.current(imported, 260)
+        showToast(`📋 已从剪贴板粘贴图片到画布（${imported.length}/${files.length}）`)
+      }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  })
+
   // ✨ AI Prompt Enhancement (Multi-Image Roles + Video Keyframe Extraction + @Mention Aware!)
-  const handleEnhancePrompt = async () => {
+  // A revision, rather than just checking the returned text, also catches A → B → A.
+  const editRevision = useRef(0)
+  const referenceRevision = JSON.stringify(connectedRefs.map(r => [
+    r.edgeId, r.sourceNode.id, r.previewFilePath, r.role, r.indexNumber,
+  ]))
+  useLayoutEffect(() => {
+    editRevision.current++
+  }, [activeNodeId, effectiveCategory, currentModelId, enhanceModelId, prompt, paramValues, rawExtraJson, referenceRevision])
+  const handleEnhancePrompt = async (preset: PromptEnhancePreset) => {
+    const startedAtRevision = editRevision.current
+    const originId = activeNodeIdRef.current
     setEnhancing(true)
     try {
       const original = prompt
@@ -2022,19 +2262,35 @@ function StudioInner() {
       const res = await api.enhancePrompt({
         prompt: original,
         mode: effectiveCategory,
+        preset,
+        targetModel: currentModelId,
+        aspectRatio: String(paramValues.aspect_ratio ?? paramValues.ratio ?? '') || undefined,
+        size: String(paramValues.size ?? paramValues.resolution ?? '') || undefined,
+        transparentBackground: paramValues.background === 'transparent',
+        generateAudio: paramValues.generate_audio === true,
         referenceDescriptors: descriptors,
         chatModel: enhanceModelId || undefined,
       })
+      if (editRevision.current !== startedAtRevision || activeNodeIdRef.current !== originId || latestPromptRef.current !== original) {
+        showToast('润色结果已返回，当前创作已切换或编辑，请重新润色')
+        return
+      }
       setPreviousPrompt(original)
+      latestPromptRef.current = res.enhancedPrompt
       setPrompt(res.enhancedPrompt)
+      if (inspectorNode) {
+        nodePromptByIdRef.current.set(inspectorNode.id, res.enhancedPrompt)
+        localStorage.setItem('lyrouter_draft_' + inspectorNode.id, res.enhancedPrompt)
+      }
       if (inspectorNode && !isLockedGeneratedNode) {
-        void api.patchNode(inspectorNode.id, { prompt: res.enhancedPrompt })
+        saveCardChanges(inspectorNode.id, { prompt: res.enhancedPrompt })
       }
       const hasVideoRef = connectedRefs.some(r => r.sourceNode.kind === 'video')
       showToast(
+        res.intentLabel ? `✨ 已按「${res.intentLabel}」方向完成润色（可点「还原」恢复原词）` :
         `✨ 已通过 ${res.modelUsed.split('/').pop()} 完成${
           res.usedVision ? (hasVideoRef ? '多素材/视频看片' : '看图') : ''
-        }提示词润色（可点「还原原词」回退）`,
+        }提示词润色（可点「还原」恢复原词）`,
       )
     } catch (err) {
       showToast(`AI 润色失败: ${err instanceof Error ? err.message : String(err)}`)
@@ -2049,13 +2305,25 @@ function StudioInner() {
     )
   }, [showToast])
 
+  const saveCardChanges = (id: string, patch: Parameters<typeof api.patchNode>[1]) => {
+    void api.patchNode(id, patch).catch(() => showToast('卡片修改未保存，请检查画布和连接后重试'))
+  }
+
   const handleSubmit = async () => {
     if (submittingLockRef.current) return
+    if (recoveryLabel && inspectorNode) {
+      await handlersRef.current.onRetryVideoDownload(inspectorNode)
+      return
+    }
+    if (!currentModel || catalogState !== 'ready') {
+      showToast('请刷新模型列表或重新选择可用模型')
+      return
+    }
     if (isDuplicateRunningSubmit) {
       handleBlockedDuplicateSubmit()
       return
     }
-    const isUpscaleNoPrompt =
+    const isUpscaleNoPrompt = canUpscale &&
       currentModelId.toLowerCase().includes('nano-banana-3') && paramValues.task === 'UPSCALE'
     const isWanWithRef =
       currentModelId.toLowerCase().includes('wan3.0') && connectedRefs.length > 0
@@ -2069,6 +2337,8 @@ function StudioInner() {
       extraParams = JSON.parse(rawExtraJson.trim()) as Record<string, unknown>
     }
 
+    const submissionParams = currentModel.dimensionConfig
+      ? resolveDockDimensions(currentModel.dimensionConfig, paramValues) : paramValues
     submittingLockRef.current = true
     setSubmitting(true)
     try {
@@ -2092,18 +2362,21 @@ function StudioInner() {
             position: branchPos,
             prompt: normalizedPrompt,
             model: currentModelId,
-            params: paramValues,
+            params: submissionParams,
             connectFrom: incomingToClone,
           })
+          adoptDraftEdges(created.edges)
           const started = await api.runNode(created.node.id, {
             prompt: normalizedPrompt,
             model: currentModelId,
-            params: paramValues,
+            params: submissionParams,
             extraParams,
           })
+          clearCardDraft(inspectorNode.id, prompt)
           focusAndFrameSubmittedNode(
             started.node,
             incomingToClone.map(c => c.sourceNodeId),
+            rawExtraJson,
           )
           markJustSubmitted()
           showToast(
@@ -2117,35 +2390,30 @@ function StudioInner() {
           const started = await api.runNode(inspectorNode.id, {
             prompt: normalizedPrompt,
             model: currentModelId,
-            params: paramValues,
+            params: submissionParams,
             extraParams,
           })
-          focusAndFrameSubmittedNode(started.node, parentIds)
+          clearCardDraft(inspectorNode.id, prompt)
+          focusAndFrameSubmittedNode(started.node, parentIds, rawExtraJson)
           markJustSubmitted()
           showToast(`✓ 已提交！该卡片正在生成中，请稍候 (${currentModelId.split('/').pop()})`)
         }
-      } else if (standaloneKind === 'image') {
-        const created = await api.submitImageTask({
-          prompt: normalizedPrompt,
-          model: currentModelId,
-          params: paramValues,
-          extraParams,
-        })
-        setPreviousPrompt(undefined)
-        focusAndFrameSubmittedNode(created.node)
-        markJustSubmitted()
-        showToast(`✓ 生图请求已提交！正在生成中，请勿重复点击 (${currentModelId.split('/').pop()})`)
       } else {
-        const created = await api.submitVideoTask({
+        const submit = standaloneKind === 'image' ? api.submitImageTask : api.submitVideoTask
+        const created = await submit({
           prompt: normalizedPrompt,
           model: currentModelId,
-          params: paramValues,
+          params: submissionParams,
           extraParams,
         })
-        setPreviousPrompt(undefined)
-        focusAndFrameSubmittedNode(created.node)
+        // Consume only the accepted input. A newer edit or a rejected request
+        // must still be available after returning from the result card.
+        standalone.setPrompt(text => text === prompt ? '' : text)
+        standalone.setPreviousPrompt(undefined)
+        standalone.setRawExtraJson(text => text === rawExtraJson ? '' : text)
+        focusAndFrameSubmittedNode(created.node, [], rawExtraJson)
         markJustSubmitted()
-        showToast(`✓ 视频请求已提交！正在生成中，请勿重复点击 (${currentModelId.split('/').pop()})`)
+        showToast(`✓ ${standaloneKind === 'image' ? '生图' : '视频'}请求已提交！正在生成中，请勿重复点击 (${currentModelId.split('/').pop()})`)
       }
     } catch (err) {
       showToast(`提交失败: ${err instanceof Error ? err.message : String(err)}`)
@@ -2157,7 +2425,7 @@ function StudioInner() {
 
   const handleCopyAgentGuidance = async (_localPaths?: string[]) => {
     const text =
-      '请帮我检查当前模型能否直接提交参考素材，或指导我配置自有存储。如确需免费托管，仅可提示我在画布中确认使用第三方 tmpfiles.org。该服务存在数据泄漏风险，请勿上传隐私数据。此消息没有授权你上传文件、选择其他图床或重试生成。'
+      '请帮我检查当前模型参考素材要求，或指导我配置 LYRouter 官方素材库与自有存储。'
     try {
       await navigator.clipboard.writeText(text)
       showToast('已复制说明指令，可粘贴到左侧 DeepSeek 对话框')
@@ -2195,12 +2463,12 @@ function StudioInner() {
           <div
             className="brand-pill"
             {...bindTip(
-              'LYRouter 多模态工作室',
+              'LYRouter Studio',
               '无限连线画布：支持文生图、多图编辑、8K 超分与有声视频创作',
             )}
           >
             <Sparkles size={13} color="#a5b4fc" />
-            <span>{isUltraNarrow ? 'Studio' : 'LYRouter Studio'}</span>
+            <span>LYRouter Studio</span>
           </div>
 
           <button
@@ -2237,16 +2505,11 @@ function StudioInner() {
             className={`status-chip clickable pin-chip ${isIconOnlyChips ? 'icon-only' : ''}`}
             {...bindTip(
               '参考素材托管配置',
-              status?.imageHost.configured
-                ? `已配置自有存储：${status.imageHost.provider.toUpperCase()}（点击可修改或测试连通性）`
-                : status?.imageHost.provider === 'free-temp'
-                  ? 'tmpfiles.org（第三方免费临时托管 · 每次上传前均需人工确认，存在数据泄漏风险）'
-                  : status?.imageHost.uploadMode === 'data-uri-only'
-                    ? '仅直传，不使用图床（点击可修改参考素材托管设置）'
-                    : '默认直接提交给模型，不使用图床（点击可配置 OSS / COS / S3 / R2 等自有存储）',
+              status?.imageHost.provider === 'lyrouter-assets'
+                ? 'LYRouter 官方素材库 · 按需托管（点击可修改或测试连通性）'
+                : status?.imageHost.configured ? '已配置自有存储' : '仅直传或尚未配置托管',
             )}
             onClick={() => {
-              setConsentPlan(null)
               setHostModalLocalPaths(undefined)
               setHostModalOpen(true)
             }}
@@ -2256,7 +2519,7 @@ function StudioInner() {
               className={`status-dot ${
                 status?.imageHost.configured
                   ? 'ok'
-                  : status?.imageHost.provider === 'free-temp'
+                  : status?.imageHost.provider === 'lyrouter-assets'
                     ? 'warn'
                     : ''
               }`}
@@ -2266,9 +2529,9 @@ function StudioInner() {
                 {isCompactBar
                   ? '托管'
                   : status?.imageHost.configured
-                    ? `托管: ${status.imageHost.provider.toUpperCase()}`
-                    : status?.imageHost.provider === 'free-temp'
-                      ? 'tmpfiles.org · 待逐次确认'
+                    ? status.imageHost.provider === 'lyrouter-assets' ? `LYRouter 官方素材库 · ${status.imageHost.uploadMode === 'auto' ? '智能自动' : status.imageHost.uploadMode === 'always-host' ? '始终托管' : '仅直传'}` : `托管: ${status.imageHost.provider.toUpperCase()}`
+                    : status?.imageHost.provider === 'lyrouter-assets'
+                      ? '官方素材库 · 待配置 Key'
                       : status?.imageHost.uploadMode === 'data-uri-only'
                         ? '仅直传'
                         : '托管: 直传'}
@@ -2285,7 +2548,15 @@ function StudioInner() {
                 ? `当前保存至：${status.storage.effectiveDir}（点击修改路径或打开文件夹）`
                 : '自定义生成的图片与视频保存在电脑上的哪个文件夹',
             )}
-            onClick={() => setStorageModalOpen(true)}
+            onClick={async () => {
+              try {
+                const storage = await api.getStorage()
+                setStatus(prev => prev ? { ...prev, storage } : prev)
+                setStorageModalOpen(true)
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : '无法读取保存目录')
+              }
+            }}
           >
             <FolderOpen size={12} color="#a5b4fc" />
             {!isIconOnlyChips && (
@@ -2294,7 +2565,7 @@ function StudioInner() {
                   ? '存储'
                   : status?.storage?.mode === 'custom'
                     ? '存储: 自定义目录'
-                    : '存储: 工作区'}
+                    : status?.storage?.workspaceFallback ? '存储: 图片目录' : '存储: 工作区'}
               </span>
             )}
           </button>
@@ -2327,23 +2598,14 @@ function StudioInner() {
             </button>
           )}
 
-          {versionInfo?.hasUpdate && (
-            <button
-              type="button"
-              className="status-chip clickable update-chip"
-              {...bindTip(
-                `发现插件新版本 v${versionInfo.latestVersion}`,
-                `当前版本 v${versionInfo.currentVersion}，点击查看两步升级指南`,
-              )}
-              onClick={() => setUpdateModalOpen(true)}
-            >
-              <ArrowUpCircle size={12} color="#34d399" />
-              <span className="status-chip-text">
-                {isCompactBar ? `v${versionInfo.latestVersion}` : `发现新版 v${versionInfo.latestVersion}`}
-              </span>
-            </button>
-          )}
         </div>
+        <button type="button" className={`version-button ${versionInfo?.hasUpdate ? 'has-update' : ''}`}
+          title={versionInfo?.hasUpdate ? `LYRouter Studio v${versionInfo.latestVersion} 有更新` : '检查更新'}
+          aria-label={versionInfo?.hasUpdate ? '查看更新' : '检查更新'}
+          onClick={() => { setUpdateModalOpen(true); if (!versionInfo) void checkVersion(true) }}>
+          <ArrowUpCircle size={16} />
+          {versionInfo?.hasUpdate && <i />}
+        </button>
 
         <div className="topbar-right">
           <button
@@ -2383,7 +2645,7 @@ function StudioInner() {
             type="button"
             className="icon-btn"
             onClick={() => void handleAutoRelayout(false)}
-            {...bindTip('一键整理排版', '按连线拓扑顺序与网格间距自动重排全部卡片，消除重叠')}
+            {...bindTip('一键整理排版', '按生成关系分组并重新排列卡片，保留各分支和层级')}
           >
             <LayoutGrid size={13} />
             {!isCompactBar && <span className="btn-label">整理排版</span>}
@@ -2400,7 +2662,7 @@ function StudioInner() {
           <button
             type="button"
             className="icon-btn"
-            onClick={() => void refreshStatusAndModels()}
+            onClick={() => void refreshStatusAndModels(true)}
             {...bindTip('刷新模型与状态', '重新从 LYRouter 同步最新可用模型列表与凭证状态')}
           >
             <RefreshCw size={13} />
@@ -2435,6 +2697,14 @@ function StudioInner() {
           </button>
         </div>
       </header>
+      {updateBanner && versionInfo?.hasUpdate && (
+        <div className="version-banner" role="status">
+          <span>LYRouter Studio v{versionInfo.latestVersion} 已发布</span>
+          <button type="button" onClick={() => setUpdateModalOpen(true)}>查看更新</button>
+          <button type="button" onClick={() => setUpdateBanner(false)}>稍后</button>
+        </div>
+      )}
+
 
       <div ref={canvasWrapperRef} className="canvas-wrapper">
         {/* Screenshot-1 Top Multi-Select Batch Wiring Capsule */}
@@ -2517,6 +2787,10 @@ function StudioInner() {
                   >
                     <Wand2 size={14} color="#38bdf8" /> 基于此图改图 / 融图
                   </button>
+                  <button type="button" className="spawn-menu-item" data-spawn-action="upscale"
+                    onClick={() => void handleSpawnFromMenu('image', 'edit_source', true)}>
+                    🔍 高清超分放大 (4K)
+                  </button>
                   <button
                     type="button"
                     className="spawn-menu-item"
@@ -2546,12 +2820,11 @@ function StudioInner() {
 
         {rfNodes.length === 0 && (
           <div className="empty-hint">
-            <h2>LYRouter 多模态连线画布</h2>
+            <h2>LYRouter Studio</h2>
             <p>
-              <strong>单独生成</strong>：直接在下方输入提示词（可点 <code>✨ AI 提示词润色</code>）点{' '}
-              <strong>(↑)</strong> 即可生图或生视频；双击空白处可指哪建哪。
+              在下方选择「生图」或「生视频」，输入描述后点击「生成」。也可先点 <code>✨ AI 润色</code>。
               <br />
-              <strong>连线引用</strong>：按住任意图片右侧 <strong>(+)</strong> 往空白处或已有节点一拖，即可连线作为改图/视频参考图！
+              双击空白处新建卡片，或从素材右侧的 <strong>+</strong> 拖出连线作为参考。
             </p>
           </div>
         )}
@@ -2633,7 +2906,12 @@ function StudioInner() {
           nodes={rfNodes}
           edges={rfEdges}
           nodeTypes={NODE_TYPES}
-          onNodesChange={onNodesChange}
+          onNodesChange={changes => {
+            if (changes.some(change => change.type === 'remove' && change.id === activeNodeIdRef.current)) {
+              focusNodeInDock()
+            }
+            onNodesChange(changes)
+          }}
           onEdgesChange={onEdgesChange}
           onConnect={conn => void handleConnect(conn)}
           onConnectStart={handleConnectStart}
@@ -2703,11 +2981,29 @@ function StudioInner() {
           compact={isCompactBar}
           onToggleCollapsed={() => setDockCollapsed(v => !v)}
           activeNode={inspectorNode}
+          targetNode={activeNode}
+          onFocusTarget={id => {
+            const node = nodesById.get(id)
+            if (node) fitToSafeViewportRef.current([node], 320)
+          }}
+          onSpawnEdit={() => {
+            if (!activeNode) return
+            const newPrompt = prompt !== activeNode.prompt ? prompt : ''
+            void spawnFromImageOrVideo(activeNode, 'image', { prompt: newPrompt }).then(created => {
+              if (created) {
+                clearCardDraft(activeNode.id, prompt)
+                nodePromptByIdRef.current.set(activeNode.id, activeNode.prompt)
+              }
+            })
+          }}
           connectedRefs={connectedRefs}
+          canUpscale={canUpscale}
           standaloneKind={standaloneKind}
           onChangeStandaloneKind={setStandaloneKind}
           onDeselectNode={() => focusNodeInDock(undefined)}
           models={models}
+          catalogState={catalogState}
+          recoveryLabel={recoveryLabel}
           chatModels={chatModels}
           enhanceModelId={enhanceModelId}
           onChangeEnhanceModel={id => {
@@ -2721,8 +3017,11 @@ function StudioInner() {
           canvasAssets={allCanvasAssets}
           selectedModelId={currentModelId}
           onChangeModel={id => {
+            if (!editingCard) {
+              setModelByCategory(prev => ({ ...prev, [effectiveCategory]: id }))
+              return
+            }
             setDockModelOverride(id)
-            setModelByCategory(prev => ({ ...prev, [effectiveCategory]: id }))
             const nextModel = models.find(m => m.id === id)
             // Reset stale cross-model dimension keys so switching never leaves incompatible size/area/ratio behind
             const nextParams: Record<string, unknown> = {
@@ -2734,6 +3033,7 @@ function StudioInner() {
               resolution: undefined,
               _uiRatio: undefined,
               _uiTier: undefined,
+              watermark: undefined, aigc_watermark: undefined,
               ...(nextModel && !nextModel.supportedParams.includes('generate_audio')
                 ? { generate_audio: undefined }
                 : {}),
@@ -2756,7 +3056,7 @@ function StudioInner() {
             }
             setParamValues(nextParams)
             if (inspectorNode && !isLockedGeneratedNode) {
-              void api.patchNode(inspectorNode.id, { model: id, params: nextParams })
+              saveCardChanges(inspectorNode.id, { model: id, params: nextParams })
             }
           }}
           prompt={prompt}
@@ -2765,6 +3065,8 @@ function StudioInner() {
             setPrompt(text)
             if (inspectorNodeRef.current) {
               nodePromptByIdRef.current.set(inspectorNodeRef.current.id, text)
+              localStorage.setItem('lyrouter_draft_' + inspectorNodeRef.current.id, text)
+              if (!isLockedGeneratedNodeRef.current) saveCardChanges(inspectorNodeRef.current.id, { prompt: text })
             }
           }}
           paramValues={paramValues}
@@ -2772,7 +3074,7 @@ function StudioInner() {
             setParamValues(prev => {
               const next = { ...prev, [key]: val }
               if (inspectorNode && !isLockedGeneratedNode) {
-                void api.patchNode(inspectorNode.id, { params: next })
+                saveCardChanges(inspectorNode.id, { params: next })
               }
               return next
             })
@@ -2781,13 +3083,19 @@ function StudioInner() {
             setParamValues(prev => {
               const next = { ...prev, ...patch }
               if (inspectorNode && !isLockedGeneratedNode) {
-                void api.patchNode(inspectorNode.id, { params: next })
+                saveCardChanges(inspectorNode.id, { params: next })
               }
               return next
             })
           }}
           rawExtraJson={rawExtraJson}
-          onChangeRawExtraJson={setRawExtraJson}
+          onChangeRawExtraJson={value => {
+            if (editingCard) {
+              if (value) cardExtras.current.set(dockTarget.id, value)
+              else cardExtras.current.delete(dockTarget.id)
+            }
+            setRawExtraJson(value)
+          }}
           onChangeEdgeRole={(edgeId, role) => {
             if (inspectorNode && isLockedGeneratedNode) {
               const oldIncoming = orderEdgesForNode(
@@ -2827,9 +3135,11 @@ function StudioInner() {
                   connectFrom: nextConnect,
                 })
                 .then(res => {
+                  adoptDraftEdges(res.edges)
                   focusAndFrameSubmittedNode(
                     res.node,
                     nextConnect.map(c => c.sourceNodeId),
+                    rawExtraJson,
                   )
                   showToast('已保留原卡片并新建对比草稿修改参考角色')
                 })
@@ -2862,7 +3172,7 @@ function StudioInner() {
                 latestPromptRef.current = nextPrompt
                 nodePromptByIdRef.current.set(inspectorNode.id, nextPrompt)
                 setPrompt(nextPrompt)
-                void api.patchNode(inspectorNode.id, { prompt: nextPrompt })
+                saveCardChanges(inspectorNode.id, { prompt: nextPrompt })
               }
             }
             void api.updateEdgeRole(edgeId, role).then(res => {
@@ -2904,9 +3214,11 @@ function StudioInner() {
                   connectFrom: nextConnect,
                 })
                 .then(res => {
+                  adoptDraftEdges(res.edges)
                   focusAndFrameSubmittedNode(
                     res.node,
                     nextConnect.map(c => c.sourceNodeId),
+                    rawExtraJson,
                   )
                   showToast('已保留原卡片并新建对比草稿移除该参考连线')
                 })
@@ -2920,7 +3232,7 @@ function StudioInner() {
               setPrompt(nextPrompt)
               if (inspectorNode) {
                 nodePromptByIdRef.current.set(inspectorNode.id, nextPrompt)
-                void api.patchNode(inspectorNode.id, { prompt: nextPrompt })
+                saveCardChanges(inspectorNode.id, { prompt: nextPrompt })
               }
             }
             void api.deleteEdge(edgeId)
@@ -2928,15 +3240,21 @@ function StudioInner() {
           onConnectCanvasImage={(src, mentionInsertion) =>
             handleConnectCanvasImageToDock(src, mentionInsertion)
           }
-          onUploadLocalReference={handleUploadLocalToDock}
+          onUploadLocalReference={async file => { await handleUploadLocalToDock(file) }}
+          onPasteImages={pasteImagesToDock}
           onEnhancePrompt={handleEnhancePrompt}
           enhancing={enhancing}
           previousPrompt={previousPrompt}
           onUndoEnhance={() => {
             if (previousPrompt !== undefined) {
+              latestPromptRef.current = previousPrompt
               setPrompt(previousPrompt)
+              if (inspectorNode) {
+                nodePromptByIdRef.current.set(inspectorNode.id, previousPrompt)
+                localStorage.setItem('lyrouter_draft_' + inspectorNode.id, previousPrompt)
+              }
               if (inspectorNode && !isLockedGeneratedNode) {
-                void api.patchNode(inspectorNode.id, { prompt: previousPrompt })
+                saveCardChanges(inspectorNode.id, { prompt: previousPrompt })
               }
               setPreviousPrompt(undefined)
             }
@@ -2952,7 +3270,15 @@ function StudioInner() {
       {lightboxState && nodesById.get(lightboxState.nodeId) && (
         <ImageLightboxModal
           node={nodesById.get(lightboxState.nodeId)!}
-          initialIndex={lightboxState.index}
+          imageCards={allCanvasAssets.filter(node => node.kind === 'image').sort((a, b) =>
+            a.position.y - b.position.y || a.position.x - b.position.x || a.createdAt - b.createdAt || a.id.localeCompare(b.id))}
+          currentIndex={lightboxState.index}
+          onNavigate={(nodeId, index) => setLightboxState({ nodeId, index })}
+          onSpawn={(node, index, kind) => {
+            setLightboxState(null)
+            void spawnFromImageOrVideo(node, kind, { index })
+          }}
+          onCopyImage={(node, index) => void handleCopyImage(node, index)}
           onClose={() => setLightboxState(null)}
           onSelectGridImage={(nodeId, index) => handlersRef.current.onSelectGridImage(nodeId, index)}
           onCopyPrompt={async text => {
@@ -2961,91 +3287,6 @@ function StudioInner() {
               showToast('已复制提示词')
             } catch {
               window.prompt('复制提示词:', text)
-            }
-          }}
-        />
-      )}
-
-      {consentPlan && !hostModalOpen && (
-        <HostConsentModal
-          plan={consentPlan}
-          onApprove={async planId => {
-            const targetNodeId = consentPlan.nodeId
-            await api.submitNodeHostDecision(targetNodeId, { planId, decision: 'approve' })
-            setConsentPlan(null)
-            showToast('已确认本次上传至 tmpfiles.org，正在继续执行任务')
-          }}
-          onCancel={async () => {
-            const targetNodeId = consentPlan.nodeId
-            const targetPlanId = consentPlan.planId
-            try {
-              const res = await api.submitNodeHostDecision(targetNodeId, {
-                planId: targetPlanId,
-                decision: 'cancel',
-              })
-              if (res?.ok === true && res?.cancelled === true) {
-                setConsentPlan(null)
-                showToast('已取消本次上传计划，本次计划未向第三方发送任何文件')
-              } else {
-                setConsentPlan(null)
-                showToast('无法确认本次取消结果，请刷新任务状态')
-              }
-            } catch (err) {
-              const httpStatus =
-                err && typeof err === 'object' && 'status' in err
-                  ? Number((err as { status?: unknown }).status)
-                  : undefined
-              if (httpStatus === 409) {
-                setConsentPlan(null)
-                showToast('上传计划已过期或已处理，请查看任务状态')
-                try {
-                  const board = await api.getBoard()
-                  if (typeof setRfNodes === 'function' && typeof toFlowNode === 'function') {
-                    setRfNodes(board.nodes.map(n => toFlowNode(n)))
-                  }
-                  if (typeof setEdgeRecords === 'function') {
-                    setEdgeRecords(board.edges)
-                  }
-                  if (typeof setRfEdges === 'function' && typeof toFlowEdge === 'function') {
-                    setRfEdges(board.edges.map(toFlowEdge))
-                  }
-                } catch {
-                  // Ignore refresh error; SSE will reconcile board state.
-                }
-                await api.getNodeHostPlan(targetNodeId).catch(() => undefined)
-              } else {
-                showToast('无法确认取消结果，请刷新任务状态或重试')
-              }
-            }
-          }}
-          onSwitchOwnStorage={async () => {
-            const targetNodeId = consentPlan.nodeId
-            const targetPlanId = consentPlan.planId
-            const fileNames = consentPlan.files.map(f => f.fileName)
-            try {
-              const res = await api.submitNodeHostDecision(targetNodeId, {
-                planId: targetPlanId,
-                decision: 'cancel',
-              })
-              setConsentPlan(null)
-              setHostModalLocalPaths(fileNames)
-              setHostModalOpen(true)
-              if (!(res?.ok === true && res?.cancelled === true)) {
-                showToast('无法确认旧上传计划是否已取消，请查看任务状态')
-              }
-            } catch (err) {
-              const httpStatus =
-                err && typeof err === 'object' && 'status' in err
-                  ? Number((err as { status?: unknown }).status)
-                  : undefined
-              setConsentPlan(null)
-              setHostModalLocalPaths(fileNames)
-              setHostModalOpen(true)
-              if (httpStatus === 409) {
-                showToast('旧上传计划已过期或已处理，请查看任务状态后再配置自有存储')
-              } else {
-                showToast('无法确认旧上传计划取消结果，请刷新任务状态')
-              }
             }
           }}
         />
@@ -3098,11 +3339,11 @@ function StudioInner() {
             const modal = deleteModal
             setDeleteModal(null)
             if (modal.mode === 'clear-board') {
-              setActiveNodeId(undefined)
+              focusNodeInDock()
               await api.clearBoard()
               showToast('已清空画布视图（本地磁盘文件均已保留）')
             } else {
-              if (activeNodeId === modal.node.id) setActiveNodeId(undefined)
+              if (activeNodeId === modal.node.id) focusNodeInDock()
               const res = await api.deleteNode(modal.node.id, false)
               showToast(
                 res.preservedFiles.length > 0
@@ -3116,7 +3357,7 @@ function StudioInner() {
               ? async () => {
                   const targetNode = deleteModal.node
                   setDeleteModal(null)
-                  if (activeNodeId === targetNode.id) setActiveNodeId(undefined)
+                  if (activeNodeId === targetNode.id) focusNodeInDock()
                   const res = await api.deleteNode(targetNode.id, true)
                   showToast(`已从画布移除并删除 ${res.deletedFiles.length} 个本地文件`)
                 }
@@ -3150,53 +3391,25 @@ function StudioInner() {
 
       {tourOpen && <FeatureTourOverlay onClose={closeFeatureTour} />}
 
-      {updateModalOpen && versionInfo && (
+      {updateModalOpen && (
         <div className="modal-backdrop" onClick={() => setUpdateModalOpen(false)}>
           <div className="modal-card" style={{ width: 'min(460px, 100%)' }} onClick={e => e.stopPropagation()}>
             <div className="modal-title">
-              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <ArrowUpCircle size={17} color="#34d399" />
-                发现插件新版本 v{versionInfo.latestVersion}
-              </span>
-              <button type="button" className="mini-btn" onClick={() => setUpdateModalOpen(false)}>
-                <X size={13} />
-              </button>
+              <span>LYRouter Studio · 检查更新</span>
+              <button type="button" className="mini-btn" onClick={() => setUpdateModalOpen(false)}><X size={13} /></button>
             </div>
-            <div style={{ fontSize: 12.5, lineHeight: 1.65, color: '#cbd5e1' }}>
-              当前运行版本为 <code>v{versionInfo.currentVersion}</code>，最新官方版本为{' '}
-              <code>v{versionInfo.latestVersion}</code>。由于 DeepSeek Harness 第三方插件需通过「卸载再重装」完成更新，请按以下步骤操作（<strong>本地已生成的图片/视频及画布排版记录不会丢失</strong>）：
-            </div>
-            <ol className="onboarding-steps" style={{ margin: '6px 0' }}>
-              <li>打开 DeepSeek Harness 左侧 <strong>「插件」</strong> 页面，找到并卸载旧版 <code>dsh-plugin-lyrouter-media</code>；</li>
-              <li>点击右上角 <strong>「+ 添加插件」</strong>（安装源保持默认的「中国大陆镜像源」）；</li>
-              <li>
-                输入包名{' '}
-                <button
-                  type="button"
-                  className="onboarding-copy-pill"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText('dsh-plugin-lyrouter-media')
-                      showToast('已复制插件包名 dsh-plugin-lyrouter-media')
-                    } catch {
-                      window.prompt('复制插件包名:', 'dsh-plugin-lyrouter-media')
-                    }
-                  }}
-                >
-                  <code>dsh-plugin-lyrouter-media</code>
-                  <Copy size={11} />
-                </button>{' '}
-                并点击安装即可。
-              </li>
-            </ol>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-              <button
-                type="button"
-                className="icon-btn primary"
-                onClick={() => setUpdateModalOpen(false)}
-              >
-                我知道了
-              </button>
+            <p>当前运行版本 {versionInfo?.currentVersion ? `v${versionInfo.currentVersion}` : '读取中'}</p>
+            <p>{versionInfo?.latestVersion ? `最新已知版本 v${versionInfo.latestVersion}` : '暂未获取最新版本'}</p>
+            <p>{checkingVersion ? '正在检查更新…' : versionInfo?.state === 'update' ? '发现新版' : versionInfo?.state === 'latest' ? '已是最新版本' : '暂时无法检查更新，可重试'}</p>
+            {versionInfo?.lastSuccessAt && <small>上次成功检查 {new Date(versionInfo.lastSuccessAt).toLocaleString()}</small>}
+            {versionInfo?.mirrorLagging && <p>官方源已更新，镜像同步中。</p>}
+            <p>在「插件 → 已安装」中找到 LYRouter Studio（<code>dsh-plugin-lyrouter-media</code>），注册表安装可在宿主支持时点击更新。本地安装请更新本地插件。</p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button className="mini-btn" disabled={checkingVersion} onClick={() => void checkVersion(true)}>检查更新</button>
+              {navigationAvailable && <button className="mini-btn amber" onClick={() => {
+                window.parent.postMessage({ type: 'lyrouter:open-plugin' }, '*')
+                setUpdateModalOpen(false)
+              }}>查看插件详情</button>}
             </div>
           </div>
         </div>

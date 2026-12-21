@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { resolveDimensionApiPatch } from '../../../src/param-profiles.js'
 import { ChevronDown, Maximize2 } from 'lucide-react'
 import type { ModelDimensionConfig, RatioOptionSpec } from '../types.js'
 
@@ -17,48 +18,6 @@ function computeBoxDims(w?: number, h?: number, maxSide = 22): { width: number; 
   return {
     width: Math.max(6, Math.round(w * scale * 10) / 10),
     height: Math.max(6, Math.round(h * scale * 10) / 10),
-  }
-}
-
-function computeApiPreviewPatch(
-  config: ModelDimensionConfig,
-  ratio: string | undefined,
-  tier: string | undefined,
-): { size?: string; aspect_ratio?: string; area?: string; ratio?: string } {
-  const effRatio = ratio || config.defaultRatio
-  const effTier = tier || config.defaultTier
-  const isAutoRatio = !effRatio || effRatio === 'auto' || effRatio === 'adaptive'
-
-  switch (config.mode) {
-    case 'size-tier-only':
-      return { size: effTier }
-    case 'size-pixels-only': {
-      const targetRatio = isAutoRatio ? config.defaultRatio || '1:1' : effRatio
-      const targetTier = effTier || config.defaultTier || Object.keys(config.pixelMap ?? {})[0] || ''
-      const mapped = config.pixelMap?.[targetTier]?.[targetRatio]
-      return { size: mapped || targetTier }
-    }
-    case 'size-pixels-or-tier': {
-      if (isAutoRatio) return { size: effTier }
-      const targetTier = effTier || config.defaultTier || Object.keys(config.pixelMap ?? {})[0] || ''
-      const mapped = config.pixelMap?.[targetTier]?.[effRatio!]
-      return { size: mapped || effTier }
-    }
-    case 'aspect-ratio-and-size':
-      return {
-        ...(isAutoRatio ? {} : { aspect_ratio: effRatio }),
-        ...(effTier ? { size: effTier } : {}),
-      }
-    case 'aspect-ratio-and-area':
-      return {
-        aspect_ratio: effRatio || 'auto',
-        area: effTier || '4K',
-      }
-    case 'ratio-and-size':
-      return {
-        ratio: effRatio || 'adaptive',
-        ...(effTier ? { size: effTier } : {}),
-      }
   }
 }
 
@@ -90,8 +49,8 @@ function inferSelectedFromParams(
   if (!tier && rawArea && validTierSet.has(rawArea)) {
     tier = rawArea
   }
-  if (!tier && rawSize && validTierSet.has(rawSize)) {
-    tier = rawSize
+  if (!tier && rawSize) {
+    tier = config.tiers.find(item => item.value.toLowerCase() === rawSize.toLowerCase())?.value
   }
 
   // Reverse-lookup pixel `size` in pixelMap if needed
@@ -110,6 +69,16 @@ function inferSelectedFromParams(
     ratio: ratio ?? config.defaultRatio,
     tier: tier ?? config.defaultTier,
   }
+}
+
+// The displayed fallback tier must also be used on submission, including migrated
+// drafts that still contain the other mode's size. Advanced JSON stays explicit.
+export function resolveDockDimensions(config: ModelDimensionConfig, params: Record<string, unknown>) {
+  const { ratio, tier } = inferSelectedFromParams(config, params)
+  const { size, aspect_ratio, area, ratio: _ratio, resolution, ...rest } = params
+  if ('_uiTier' in rest) rest._uiTier = tier
+  if ('_uiRatio' in rest) rest._uiRatio = ratio
+  return { ...rest, ...resolveDimensionApiPatch(config, ratio, tier) }
 }
 
 function WireframeBox({
@@ -151,7 +120,7 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
   )
 
   const apiPreview = useMemo(
-    () => computeApiPreviewPatch(config, activeRatio, activeTier),
+    () => resolveDimensionApiPatch(config, activeRatio, activeTier),
     [config, activeRatio, activeTier],
   )
 
@@ -174,7 +143,7 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
   }, [open])
 
   const commitSelection = (nextRatio: string | undefined, nextTier: string | undefined) => {
-    const apiPatch = computeApiPreviewPatch(config, nextRatio, nextTier)
+    const apiPatch = resolveDimensionApiPatch(config, nextRatio, nextTier)
     onApplyDimensionParams({
       _uiRatio: nextRatio,
       _uiTier: nextTier,

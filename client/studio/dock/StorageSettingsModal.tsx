@@ -115,7 +115,7 @@ export function StorageSettingsModal({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ fontSize: 11.5, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 5 }}>
               <HardDrive size={12} color="#818cf8" />
-              当前生效目录（画布与左侧对话生图/生视频共用）
+              {status?.workspaceFallback ? '未获取到会话工作区，当前保存到系统图片目录' : '当前保存目录'}
             </span>
             <button
               type="button"

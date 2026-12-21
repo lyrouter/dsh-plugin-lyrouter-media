@@ -56,16 +56,6 @@ export async function runHostConnectivityProbe(options: {
   if (cfg.provider === 'none') {
     throw new Error('请先选择具体的托管服务后再执行连通性测试。')
   }
-  if (cfg.provider === 'free-temp' && confirmTempTest !== true) {
-    throw new HostAdapterError({
-      provider: 'free-temp',
-      stage: 'config',
-      errorCode: 'TMPFILES_TEST_CONSENT_REQUIRED',
-      message:
-        '向第三方 tmpfiles.org 上传测试图片前需要单独确认风险提示。本次测试不会发送你的素材，也不会授权后续上传。',
-    })
-  }
-
   const provider = cfg.provider as HostId
   const adapter = createHostAdapter(cfg, resolved.secret)
 
@@ -77,7 +67,7 @@ export async function runHostConnectivityProbe(options: {
     : {
         ok: true,
         skipped: true,
-        message: provider === 'free-temp' ? '未验证清理，由第三方管理' : '该服务不支持自动删除测试对象',
+        message: '该服务不支持自动删除测试对象',
       }
 
   let uploadedObj: HostObject | undefined
@@ -225,7 +215,7 @@ export async function runHostConnectivityProbe(options: {
     }
 
     const isObjectStorage =
-      provider === 'oss' || provider === 'cos' || provider === 's3' || provider === 'r2'
+      provider === 'lyrouter-assets' || provider === 'oss' || provider === 'cos' || provider === 's3' || provider === 'r2'
     if (isObjectStorage) {
       const readHash = createHash('sha256').update(readBytes).digest('hex')
       if (readHash !== SYNTHETIC_PNG_SHA256) {

@@ -1,3 +1,4 @@
+import { resolveLyRouterEndpoint } from '../auth.js'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -21,7 +22,7 @@ export const SUPPORTED_IMAGE_HOST_PROVIDERS = new Set<ImageHostProviderType>([
   's3',
   'r2',
   'webhook',
-  'free-temp',
+  'lyrouter-assets',
 ])
 
 export const REMOVED_LEGACY_PROVIDERS = new Set<string>(['imgbb', 'smms', 'lsky'])
@@ -62,6 +63,7 @@ export function maskAccessKeyId(ak?: string): string | undefined {
  */
 export function redactSensitiveUrls(input: string): string {
   return input
+    .replace(/https:\/\/storage\.lyrouter\.com\/[^\s"'<>]+/gi, '[官方素材签名链接已脱敏]')
     .replace(
       /(https?:\/\/[^\s"'<>?#]+)\?([^\s"'<>#]+)/gi,
       (_full, base: string, query: string) => {
@@ -139,6 +141,8 @@ function computeConfigVersion(cfg: ImageHostConfig): string {
     fileFieldName: cfg.fileFieldName ?? '',
     responseUrlPath: cfg.responseUrlPath ?? '',
     allowedDownloadHosts: cfg.allowedDownloadHosts ?? [],
+    authHeaderName: cfg.authHeaderName ?? '',
+    authHeaderPrefix: cfg.authHeaderPrefix ?? '',
   })
   return createHash('sha256').update(stable).digest('hex').slice(0, 16)
 }
@@ -157,7 +161,7 @@ function pickProviderWhitelist(
     uploadMode,
   }
 
-  if (provider === 'none' || provider === 'free-temp') {
+  if (provider === 'none' || provider === 'lyrouter-assets') {
     return base
   }
 
@@ -296,7 +300,7 @@ export async function loadEffectiveImageHostState(
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code
-    if (code && code !== 'ENOENT') {
+    if (code !== 'ENOENT') {
       corrupted = true
     }
   }
@@ -316,7 +320,8 @@ export async function loadEffectiveImageHostState(
     ? persistedRaw
     : (baseConfig as unknown as Record<string, unknown>)
 
-  const rawProvider = typeof sourceRaw.provider === 'string' ? sourceRaw.provider.trim() : 'none'
+  const legacyTemp = sourceRaw.provider === 'free-temp'
+  const rawProvider = legacyTemp ? 'lyrouter-assets' : typeof sourceRaw.provider === 'string' ? sourceRaw.provider.trim() : 'none'
 
   if (REMOVED_LEGACY_PROVIDERS.has(rawProvider)) {
     const safeMode: ReferenceUploadMode =
@@ -348,7 +353,7 @@ export async function loadEffectiveImageHostState(
         ? { ...(baseConfig as unknown as Record<string, unknown>), ...persistedRaw }
         : persistedRaw
 
-  const normalized = pickProviderWhitelist(rawProvider, mergedRaw)
+  const normalized = pickProviderWhitelist(rawProvider, legacyTemp ? { uploadMode: sourceRaw.uploadMode === 'data-uri-only' ? 'data-uri-only' : 'auto' } : mergedRaw)
   const migrationSuggestion =
     rawProvider === 's3' ? detectLegacyS3MigrationSuggestion(mergedRaw) : undefined
 
@@ -370,6 +375,9 @@ export async function resolveImageHostSecret(
   ctx: Context,
   hostConfig: ImageHostConfig,
 ): Promise<string | undefined> {
+  if (hostConfig.provider === 'lyrouter-assets') {
+    return (await resolveLyRouterEndpoint(ctx).catch(() => undefined))?.apiKey
+  }
   const refName = hostConfig.apiKeyRef?.trim()
   if (!refName || !isCredentialRefName(refName)) return undefined
   const credentials = ctx.get('credentials')
@@ -420,7 +428,7 @@ export async function resolveDraftImageHostConfig(options: {
 
   if (REMOVED_LEGACY_PROVIDERS.has(requestedProvider)) {
     throw new Error(
-      `不支持已下线的图床服务 "${requestedProvider}"。请选择「不使用图床」、阿里云 OSS、腾讯云 COS、S3 / R2、自定义 Webhook 或第三方临时托管 tmpfiles.org。`,
+      `不支持已下线的图床服务 "${requestedProvider}"。请选择「不使用图床」、阿里云 OSS、腾讯云 COS、S3 / R2、自定义 Webhook 或LYRouter 官方素材库。`,
     )
   }
   if (!isSupportedProvider(requestedProvider)) {
@@ -454,7 +462,9 @@ export async function resolveDraftImageHostConfig(options: {
   }
 
   let effectiveSecret: string | undefined
-  if (secretToken && secretToken.trim().length > 0) {
+  if (normalized.provider === 'lyrouter-assets') {
+    effectiveSecret = await resolveImageHostSecret(ctx, normalized)
+  } else if (secretToken && secretToken.trim().length > 0) {
     effectiveSecret = secretToken.trim()
   } else if (!identityChanged && normalized.apiKeyRef) {
     effectiveSecret = await resolveImageHostSecret(ctx, normalized)
@@ -483,7 +493,7 @@ export async function saveImageHostConfig(
 
   if (
     merged.provider !== 'none' &&
-    merged.provider !== 'free-temp' &&
+    merged.provider !== 'lyrouter-assets' &&
     secretToken &&
     secretToken.trim().length > 0
   ) {
@@ -513,9 +523,8 @@ export function checkHostConfigCompleteness(
   if (cfg.provider === 'none') {
     return { ready: false }
   }
-  if (cfg.provider === 'free-temp') {
-    // CRITICAL: `free-temp` preference is NEVER treated as ready/auto-configured — always requires per-use consent!
-    return { ready: false }
+  if (cfg.provider === 'lyrouter-assets') {
+    return { ready: hasSecret, missingReason: hasSecret ? undefined : '请先配置 LYRouter API Key' }
   }
   if (cfg.provider === 'oss') {
     if (!cfg.bucket) return { ready: false, missingReason: '缺少阿里云 OSS Bucket 名称' }
@@ -574,7 +583,7 @@ export async function describeImageHostStatus(
     provider: cfg.provider,
     uploadMode: cfg.uploadMode,
     configured: completeness.ready,
-    requiresPerUseConsent: cfg.provider === 'free-temp',
+    requiresPerUseConsent: false,
     hasSecret,
     hasAccessKeyId: Boolean(cfg.accessKeyId),
     accessKeyIdMasked: maskAccessKeyId(cfg.accessKeyId),

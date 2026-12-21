@@ -11,20 +11,18 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const { CanvasStore } = await import(join(ROOT, 'dist/canvas-store.js'))
 const { LyRouterClient, VideoDownloadError } = await import(join(ROOT, 'dist/client.js'))
 const { DEFAULT_CONFIG } = await import(join(ROOT, 'dist/config.js'))
-const { HostConsentManager, saveImageHostConfig, testImageHostConnectivity } = await import(
+const { saveImageHostConfig, testImageHostConnectivity } = await import(
   join(ROOT, 'dist/image-host.js'),
 )
 const { signOssV4HeaderRequest, signOssV4PresignedGetUrl } = await import(
   join(ROOT, 'dist/image-host/providers/oss.js'),
-)
-const { extractTmpfilesSignedDownloadUrl } = await import(
-  join(ROOT, 'dist/image-host/providers/tmpfiles.js'),
 )
 const { resolveModelDimensionConfig } = await import(join(ROOT, 'dist/param-profiles.js'))
 const { createStudioRequestHandler } = await import(join(ROOT, 'dist/server/routes.js'))
 const { validateImageBuffer, validateVideoFile } = await import(join(ROOT, 'dist/storage.js'))
 const { createCanvasActionTool } = await import(join(ROOT, 'dist/tools/canvas-action.js'))
 const { createConfigureImageHostTool } = await import(join(ROOT, 'dist/tools/configure-image-host.js'))
+const { createEditImageTool } = await import(join(ROOT, 'dist/tools/edit-image.js'))
 const { createGenerateImageTool } = await import(join(ROOT, 'dist/tools/generate-image.js'))
 const { createGenerateVideoTool } = await import(join(ROOT, 'dist/tools/generate-video.js'))
 const { createQueryVideoTool } = await import(join(ROOT, 'dist/tools/query-video.js'))
@@ -78,6 +76,9 @@ await mkdir(process.env.DSH_HOME, { recursive: true })
 await mkdir(workspaceDir, { recursive: true })
 
 const credVault = new Map([['LYROUTER_API_KEY', 'sk-test-offline-only']])
+let releasedObservations = 0
+const chatA = join(tempRoot, '会话 A')
+const chatB = join(tempRoot, '会话 B')
 const fakeCtx = {
   get(name) {
     if (name === 'credentials') {
@@ -91,9 +92,15 @@ const fakeCtx = {
         },
       }
     }
+    if (name === 'sessions') return { get: id => id === 'chat-A' ? { header:{ cwd: workspaceDir } } : undefined }
+    if (name === 'sessionQuery') return { observeSession: async id => id === 'chat-B' ? {
+      header: {cwd: workspaceDir}, projections: { values: { workingDirectory: chatB } },
+      [Symbol.dispose]() { releasedObservations++ },
+    } : undefined }
     if (name === 'workingDirectory') {
       return {
         defaultDirectory: workspaceDir,
+        get: () => chatA,
         async ensure() {
           return workspaceDir
         },
@@ -112,7 +119,12 @@ const endpoint = {
 
 // --- Strict mock fetch: NEVER falls back to real network ---
 const gatewayCalls = []
-let tmpfilesUploads = []
+const officialAssets = new Map()
+let officialUploads = []
+let assetSerial = 0
+let assetUploadHook
+let assetRejectAt
+let imageSubmitError
 let videoJobPollIndex = 0
 let videoJobMode = 'queued-to-completed' // 'queued-to-completed' | 'failed'
 let videoContentMode = 'redirect-valid' // 'redirect-html' | 'redirect-valid' | 'direct-valid' | 'json-valid' | '12b-stub' | 'truncated-mp4' | 'empty'
@@ -125,27 +137,42 @@ globalThis.fetch = async (input, init) => {
   const method = (init?.method || 'GET').toUpperCase()
   const headers = init?.headers ? Object.fromEntries(new Headers(init.headers).entries()) : {}
 
-  // 1. tmpfiles.org mock (mirrors real 2026 signed `/dl/<token>/<id>/<name>` protocol)
-  if (url === 'https://tmpfiles.org/api/v1/upload' && method === 'POST') {
-    assert.equal(headers.authorization, undefined, 'tmpfiles must never receive Authorization')
-    const form = init.body
-    const file = form.get('file')
-    const bytes = Buffer.from(await file.arrayBuffer())
-    const sha = createHash('sha256').update(bytes).digest('hex')
-    const id = `tf-${tmpfilesUploads.length + 1}`
-    tmpfilesUploads.push({ id, size: bytes.byteLength, sha })
-    return new Response(
-      JSON.stringify({ status: 'success', data: { url: `https://tmpfiles.org/${id}/upload.png` } }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    )
+  // Official asset API. Every request remains inside this mock.
+  if (url === 'https://assets.lyrouter.com/v1/assets/presign') {
+    assert.equal(headers.authorization, 'Bearer sk-test-offline-only')
+    assert.equal(init.redirect, 'error')
+    assert.ok(headers['idempotency-key'])
+    const spec = JSON.parse(init.body)
+    assert.ok(!spec.filename.includes('/'))
+    const id = 'asset_' + (++assetSerial).toString(16).padStart(32, '0')
+    officialAssets.set(id, spec)
+    return Response.json({ id, status: 'pending', upload: { method: 'POST', url: 'https://storage.lyrouter.com/', fields: { key: id, 'Content-Type': spec.content_type }, expires_at: new Date(Date.now()+60000).toISOString() }, complete_by: new Date(Date.now()+120000).toISOString() })
   }
-  if (/^https:\/\/tmpfiles\.org\/tf-\d+\/upload\.png$/.test(url) && method === 'GET') {
-    assert.equal(headers.authorization, undefined, 'tmpfiles viewer must never receive Authorization')
-    const u = new URL(url)
-    return new Response(
-      `<!DOCTYPE html><html><body><a href="https://tmpfiles.org/dl/1797247588.sig123456${u.pathname}">Download</a></body></html>`,
-      { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
-    )
+  if (url === 'https://storage.lyrouter.com/' && method === 'POST') {
+    assert.equal(headers.authorization, undefined)
+    assert.equal(headers.cookie, undefined)
+    assert.equal(init.redirect, 'manual')
+    assert.equal([...init.body.keys()].at(-1), 'file')
+    if (assetRejectAt === officialUploads.length + 1) return new Response(null,{status:500})
+    const id = init.body.get('key'), spec = officialAssets.get(id)
+    const file = init.body.get('file')
+    assert.equal(file.type, spec.content_type)
+    spec.bytes = Buffer.from(await file.arrayBuffer())
+    assert.equal(spec.bytes.length, spec.size)
+    officialUploads.push(id)
+    await assetUploadHook?.()
+    return new Response(null, { status: 204 })
+  }
+  if (url.startsWith('https://assets.lyrouter.com/v1/assets/') && url.endsWith('/complete')) {
+    assert.equal(headers.authorization, 'Bearer sk-test-offline-only')
+    assert.equal(init.body, undefined)
+    const id = url.split('/').at(-2), spec = officialAssets.get(id)
+    return Response.json({ id, status: 'ready', type: spec.content_type.split('/')[0], content_type: spec.content_type, size: spec.size, url: `https://storage.lyrouter.com/ready/${spec.filename}?signature=${id}`, download_expires_at: new Date(Date.now()+3600000).toISOString(), expires_at: new Date(Date.now()+7200000).toISOString() })
+  }
+  if (url.startsWith('https://storage.lyrouter.com/ready/')) {
+    assert.equal(headers.authorization, undefined)
+    const spec = officialAssets.get(new URL(url).searchParams.get('signature'))
+    return new Response(spec.bytes, { headers: { 'Content-Type': spec.content_type } })
   }
 
   // 2. Mock OSS (both default host and CNAME)
@@ -256,6 +283,7 @@ globalThis.fetch = async (input, init) => {
     gatewayCalls.push({ method, path: sub, body })
 
     if (sub === '/images/generations' || sub === '/images/edits') {
+      if (imageSubmitError) { const failure=imageSubmitError; imageSubmitError=undefined; return Response.json({error:{code:failure.code,message:failure.message}},{status:failure.status}) }
       if (imageResponseMode === 'url-html') {
         return new Response(JSON.stringify({ data: [{ url: 'https://mock.invalid/image-html.png' }] }), {
           status: 200,
@@ -361,10 +389,12 @@ globalThis.fetch = async (input, init) => {
 
 const fastConfig = { ...DEFAULT_CONFIG, videoPollIntervalMs: 5 }
 const client = new LyRouterClient(endpoint, fastConfig, { clientSource: 'canvas' })
-const store = new CanvasStore(workspaceDir, 'outputs/lyrouter')
+// Match the desktop's shared board when the simulated chat workspace changes.
+const store = new CanvasStore(workspaceDir, 'outputs/lyrouter', {
+  globalBoardPath: join(process.env.DSH_HOME, 'lyrouter-board.json'),
+})
 await store.ensureLoaded()
-const consentManager = new HostConsentManager()
-const handler = createStudioRequestHandler(fakeCtx, fastConfig, store, consentManager)
+const handler = createStudioRequestHandler(fakeCtx, fastConfig, store)
 
 async function callRoute(method, subPath, bodyObj, extraHeaders = {}) {
   const rawBody = bodyObj !== undefined ? JSON.stringify(bodyObj) : ''
@@ -485,144 +515,118 @@ try {
   assert.equal(gatewayCalls[0].body.size, '1K')
 
   // =========================================================================
-  // FIX 02: Free-temp partial plan (`Qwen 2.0 + auto + free-temp`, A=2MiB inline, B=5MiB upload)
-  // Both orders [A, B] and [B, A], plus stale cancel check & whole-batch pre-check!
-  // =========================================================================
-  const smallA = join(workspaceDir, 'small-2mb.png')
-  const bigB = join(workspaceDir, 'big-5mb.jpg')
-  const bufA = Buffer.concat([VALID_PNG.subarray(0, VALID_PNG.length - 12), Buffer.alloc(2 * 1024 * 1024, 0x33), VALID_PNG.subarray(VALID_PNG.length - 12)])
-  const bufB = Buffer.concat([VALID_JPEG.subarray(0, VALID_JPEG.length - 2), Buffer.alloc(5 * 1024 * 1024, 0x44), Buffer.from([0xff, 0xd9])])
-  const shaA = createHash('sha256').update(bufA).digest('hex')
-  await writeFile(smallA, bufA)
-  await writeFile(bigB, bufB)
-
-  await saveImageHostConfig(fakeCtx, { provider: 'free-temp', uploadMode: 'auto' })
-  const nodeA = await store.upsertNode({
-    id: 'n_small_a', kind: 'image', status: 'completed', prompt: 'A', model: 'local-upload',
-    params: {}, filePaths: [smallA], selectedIndex: 0, source: 'upload', position: { x: 0, y: 0 }, createdAt: Date.now(),
-  })
-  const nodeB = await store.upsertNode({
-    id: 'n_big_b', kind: 'image', status: 'completed', prompt: 'B', model: 'local-upload',
-    params: {}, filePaths: [bigB], selectedIndex: 0, source: 'upload', position: { x: 0, y: 100 }, createdAt: Date.now(),
-  })
-
-  for (const order of ['AB', 'BA']) {
-    tmpfilesUploads = []
-    gatewayCalls.length = 0
-    const sources = order === 'AB' ? [nodeA, nodeB] : [nodeB, nodeA]
-    const draft = (
-      await callRoute('POST', '/nodes/draft', {
-        kind: 'image',
-        prompt: `qwen mixed ${order}`,
-        model: 'alibaba/qwen-image-2.0',
-        connectFrom: [
-          { sourceNodeId: sources[0].id, role: 'edit_source' },
-          { sourceNodeId: sources[1].id, role: 'edit_extra' },
-        ],
-      })
-    ).json()
-
-    await callRoute('POST', `/nodes/${draft.node.id}/run`, { prompt: `qwen mixed ${order}` })
-    await new Promise(r => setTimeout(r, 150))
-    assert.equal(tmpfilesUploads.length, 0, `${order}: 0 uploads before consent`)
-    assert.equal(gatewayCalls.length, 0, `${order}: 0 model calls before consent`)
-
-    const plan = (await callRoute('GET', `/nodes/${draft.node.id}/host-plan`)).json().plan
-    assert.equal(plan.fileCount, 1, `${order}: consent modal must list ONLY big file B`)
-    assert.equal(plan.files[0].fileName, 'big-5mb.jpg')
-
-    // Approve & concurrent duplicate approve
-    const [res1, res2] = await Promise.all([
-      callRoute('POST', `/nodes/${draft.node.id}/host-decision`, { planId: plan.planId, decision: 'approve' }),
-      callRoute('POST', `/nodes/${draft.node.id}/host-decision`, { planId: plan.planId, decision: 'approve' }),
-    ])
-    const statuses = [res1.status, res2.status].sort((x, y) => x - y)
-    assert.deepEqual(statuses, [202, 409], `${order}: concurrent approve must allow exactly 1`)
-
-    await new Promise(r => setTimeout(r, 250))
-    assert.equal(tmpfilesUploads.length, 1, `${order}: ONLY big file B uploaded once`)
-    assert.equal(gatewayCalls.length, 1, `${order}: model called once`)
-    assert.equal(store.getNode(draft.node.id).status, 'completed')
-
-    const sentImages = gatewayCalls[0].body.image
-    assert.equal(sentImages.length, 2)
-    if (order === 'AB') {
-      assert.ok(sentImages[0].startsWith('data:image/png;base64,'))
-      const decodedSha = createHash('sha256')
-        .update(Buffer.from(sentImages[0].split(',')[1], 'base64'))
-        .digest('hex')
-      assert.equal(decodedSha, shaA)
-      assert.equal(sentImages[1], 'https://tmpfiles.org/dl/1797247588.sig123456/tf-1/upload.png')
-    } else {
-      assert.equal(sentImages[0], 'https://tmpfiles.org/dl/1797247588.sig123456/tf-1/upload.png')
-      assert.ok(sentImages[1].startsWith('data:image/jpeg;base64,') || sentImages[1].startsWith('data:image/png;base64,'))
-      const decodedSha = createHash('sha256')
-        .update(Buffer.from(sentImages[1].split(',')[1], 'base64'))
-        .digest('hex')
-      assert.equal(decodedSha, shaA)
-    }
+  // 0.2.2 shared whole-image-group decisions and task guards.
+  const { prepareImageEditGroup, prepareVideoReferences } = await import(join(ROOT, 'dist/reference-contract.js'))
+  const sized = async (name, size, fill) => {
+    const path = join(workspaceDir, name)
+    const bytes = Buffer.alloc(size, fill)
+    VALID_PNG.copy(bytes)
+    await writeFile(path, bytes)
+    return path
   }
-
-  // Stale cancel for old plan A must NOT revoke newer plan B
-  const staleDraft = (
-    await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      prompt: 'stale cancel test',
-      model: 'alibaba/qwen-image-2.0',
-      connectFrom: [{ sourceNodeId: nodeB.id, role: 'edit_source' }],
-    })
-  ).json()
-  await callRoute('POST', `/nodes/${staleDraft.node.id}/run`, { prompt: 'p1' })
-  await new Promise(r => setTimeout(r, 120))
-  const planOld = (await callRoute('GET', `/nodes/${staleDraft.node.id}/host-plan`)).json().plan
-  await callRoute('POST', `/nodes/${staleDraft.node.id}/run`, { prompt: 'p2' })
-  await new Promise(r => setTimeout(r, 120))
-  const planNew = (await callRoute('GET', `/nodes/${staleDraft.node.id}/host-plan`)).json().plan
-  assert.notEqual(planOld.planId, planNew.planId)
-  const staleCancel = await callRoute('POST', `/nodes/${staleDraft.node.id}/host-decision`, {
-    planId: planOld.planId,
-    decision: 'cancel',
-  })
-  assert.equal(staleCancel.status, 409)
-  const stillActive = await callRoute('GET', `/nodes/${staleDraft.node.id}/host-plan`)
-  assert.equal(stillActive.status, 200)
-  assert.equal(stillActive.json().plan.planId, planNew.planId)
-
-  // Whole-batch pre-check: 2 files needing upload, tamper 2nd file before approve -> 409 and 0 files uploaded (1st NEVER sent!)
-  const bigC = join(workspaceDir, 'big-5mb-c.jpg')
-  await writeFile(bigC, bufB)
-  const twoBigDraft = (
-    await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      prompt: 'two big tamper slot 2',
-      model: 'alibaba/qwen-image-2.0',
-      connectFrom: [
-        { sourceNodeId: nodeB.id, role: 'edit_source' },
-        {
-          sourceNodeId: (
-            await store.upsertNode({
-              id: 'n_big_c', kind: 'image', status: 'completed', prompt: 'C', model: 'local-upload',
-              params: {}, filePaths: [bigC], selectedIndex: 0, source: 'upload', position: { x: 0, y: 200 }, createdAt: Date.now(),
-            })
-          ).id,
-          role: 'edit_extra',
-        },
-      ],
-    })
-  ).json()
-  tmpfilesUploads = []
-  await callRoute('POST', `/nodes/${twoBigDraft.node.id}/run`, { prompt: 'two big tamper slot 2' })
-  await new Promise(r => setTimeout(r, 150))
-  const twoBigPlan = (await callRoute('GET', `/nodes/${twoBigDraft.node.id}/host-plan`)).json().plan
-  assert.equal(twoBigPlan.fileCount, 2)
-  // Tamper 2nd file bytes on disk after plan creation
-  await writeFile(bigC, Buffer.concat([bufB, Buffer.from([0x00])]))
-  const tamperApprove = await callRoute('POST', `/nodes/${twoBigDraft.node.id}/host-decision`, {
-    planId: twoBigPlan.planId,
-    decision: 'approve',
-  })
-  assert.equal(tamperApprove.status, 409)
-  assert.equal(tmpfilesUploads.length, 0, 'Fix 02: Tampered 2nd slot MUST abort BEFORE uploading 1st slot!')
+  const smallA = await sized('2m.png', 2*1024*1024, 1)
+  const bigB = await sized('5m.png', 5*1024*1024, 2)
+  const six = await sized('6m.png', 6*1024*1024, 3)
+  const sixMinus = await sized('6m-minus.png', 6*1024*1024-1, 4)
+  const sixPlus = await sized('6m-plus.png', 6*1024*1024+1, 5)
+  const seven = await sized('7m.png', 7*1024*1024, 6)
+  await saveImageHostConfig(fakeCtx, { provider: 'lyrouter-assets', uploadMode: 'auto' })
+  const prepare = sourceInputs => prepareImageEditGroup({ ctx: fakeCtx, baseConfig: fastConfig.imageHost, workspaceDir, model: 'alibaba/qwen-image-2.0', sourceInputs })
+  for (const [inputs, uploadCount] of [[[smallA,bigB],0], [[bigB,smallA],0], [[six,sixMinus],0], [[six,six],0], [[six,sixPlus],2], [[seven,seven],1]]) {
+    officialUploads = []
+    const group = await prepare(inputs)
+    assert.equal(officialUploads.length, uploadCount)
+    assert.equal(group.sources.length, inputs.length)
+    assert.ok(group.sources.every(item => item.isPublicUrl === Boolean(uploadCount)))
+  }
+  assert.ok((await prepare([six])).sources.every(item=>!item.isPublicUrl))
+  const four = await Promise.all([0,1,2,3].map(index=>sized(`3.25m-${index}.png`,3.25*1024*1024,100+index)))
+  officialUploads=[]
+  const fourGroup=await prepareImageEditGroup({ctx:fakeCtx,baseConfig:fastConfig.imageHost,workspaceDir,model:'google/gemini-nano-banana-3',sourceInputs:four})
+  assert.equal(officialUploads.length,4)
+  assert.ok(fourGroup.sources.every(item=>item.isPublicUrl))
+  officialUploads=[]
+  const inlineOnly=await prepareImageEditGroup({ctx:fakeCtx,baseConfig:fastConfig.imageHost,workspaceDir,model:'google/gemini-3.1-flash-image',sourceInputs:[seven,six]})
+  assert.ok(inlineOnly.sources.every(item=>!item.isPublicUrl))
+  assert.equal(officialUploads.length,0)
+  await saveImageHostConfig(fakeCtx,{provider:'lyrouter-assets',uploadMode:'data-uri-only'})
+  assert.ok((await prepare([seven,six])).sources.every(item=>!item.isPublicUrl))
+  await assert.rejects(()=>prepare(['https://example.test/input.png',smallA]),/HTTPS/)
+  assert.equal(officialUploads.length,0)
+  await saveImageHostConfig(fakeCtx,{provider:'lyrouter-assets',uploadMode:'auto'})
+  const data = 'data:image/png;base64,' + VALID_PNG.toString('base64')
+  officialUploads = []
+  const mixed = await prepare(['https://example.test/a.png?token=unchanged', smallA, data])
+  assert.equal(mixed.sources[0].value, 'https://example.test/a.png?token=unchanged')
+  assert.ok(mixed.sources.every(item => item.isPublicUrl))
+  assert.equal(officialUploads.length, 2)
+  const mask = await prepareImageEditGroup({ ctx: fakeCtx, baseConfig: fastConfig.imageHost, workspaceDir, model: 'google/gemini-nano-banana-3', sourceInputs: [seven,six], maskInput: data })
+  assert.ok(mask.sources.every(item => item.isPublicUrl))
+  assert.equal(mask.maskValue, data)
+  const video = await prepareVideoReferences({ ctx: fakeCtx, baseConfig: fastConfig.imageHost, workspaceDir, model: 'bytedance/doubao-seedance-2.5', firstFrameInputs:[seven], lastFrameInputs:[six], referenceImageInputs:[],inputReferenceInputs:[] })
+  assert.ok(video.firstFrame.isPublicUrl && video.lastFrame.isPublicUrl)
+  const createSource = (id,path,y) => store.upsertNode({ id, kind:'image', status:'completed', prompt:id, model:'local-upload', params:{}, filePaths:[path], selectedIndex:0, source:'upload',position:{x:0,y},createdAt:Date.now() })
+  const nodeA = await createSource('n_small_a', smallA,0)
+  const nodeB = await createSource('n_big_b', bigB,100)
+  const nodeC = await createSource('n_large_c',seven,200)
+  const nodeD = await createSource('n_large_d',six,300)
+  for (const [sources, hosted] of [[[nodeA,nodeB],false], [[nodeB,nodeA],false], [[nodeC,nodeD],true]]) {
+    const draft = (await callRoute('POST','/nodes/draft',{ kind:'image', model:'alibaba/qwen-image-2.0',prompt:'group request',connectFrom:sources.map((source,index)=>({sourceNodeId:source.id,role:index?'edit_extra':'edit_source'}))})).json().node
+    gatewayCalls.length=0
+    officialUploads=[]
+    const duplicate = await Promise.all([callRoute('POST',`/nodes/${draft.id}/run`,{prompt:'group request'}),callRoute('POST',`/nodes/${draft.id}/run`,{prompt:'group request'})])
+    assert.deepEqual(duplicate.map(result=>result.status).sort(),[202,409])
+    const done=await waitNodeTerminal(draft.id)
+    assert.equal(done.status,'completed', done.error)
+    assert.equal(gatewayCalls.length,1)
+    assert.ok(gatewayCalls[0].body.image.every(value=>value.startsWith(hosted?'https:':'data:')))
+    assert.equal(officialUploads.length,hosted?2:0)
+    assert.equal((await callRoute('POST',`/nodes/${draft.id}/host-decision`,{decision:'approve',planId:'old'})).status,410)
+    assert.equal(store.getNode(draft.id).status,'completed')
+  }
+  const agentEdit = createEditImageTool(fakeCtx,fastConfig,store)
+  for (const [paths,hosted] of [[[smallA,bigB],false], [[seven,six],true]]) {
+    officialUploads=[]
+    gatewayCalls.length=0
+    await agentEdit.execute({ imagePath:paths[0],extraImagePaths:[paths[1]],model:'alibaba/qwen-image-2.0',prompt:'agent group' },{signal:undefined,agent:{}})
+    assert.equal(gatewayCalls.length,1)
+    assert.ok(gatewayCalls[0].body.image.every(value=>value.startsWith(hosted?'https:':'data:')))
+    assert.equal(gatewayCalls[0].body.watermark,false)
+    assert.equal(officialUploads.length,hosted?2:0)
+  }
+  // Retry one confirmed pre-acceptance payload rejection as an entire URL group.
+  const agentArgs={imagePath:smallA,extraImagePaths:[bigB],model:'alibaba/qwen-image-2.0',prompt:'whole-group retry'}
+  officialUploads=[];gatewayCalls.length=0
+  imageSubmitError={status:413,code:'request_body_too_large',message:'Request payload too large'}
+  await agentEdit.execute(agentArgs,{signal:undefined,agent:{}})
+  assert.equal(gatewayCalls.length,2)
+  assert.ok(gatewayCalls[0].body.image.every(value=>value.startsWith('data:')))
+  assert.ok(gatewayCalls[1].body.image.every(value=>value.startsWith('https:')))
+  assert.equal(officialUploads.length,2)
+  officialUploads=[];gatewayCalls.length=0
+  imageSubmitError={status:503,code:'service_unavailable',message:'Temporary service failure'}
+  await assert.rejects(()=>agentEdit.execute(agentArgs,{signal:undefined,agent:{}}))
+  assert.equal(gatewayCalls.length,1)
+  assert.equal(officialUploads.length,0)
+  officialUploads=[];gatewayCalls.length=0;assetRejectAt=2
+  try {
+    await assert.rejects(()=>agentEdit.execute({...agentArgs,imagePath:seven,extraImagePaths:[six]},{signal:undefined,agent:{}}),/已完成 1\/2/)
+    assert.equal(gatewayCalls.length,0)
+    assert.equal(officialUploads.length,1)
+  } finally { assetRejectAt=undefined }
+  officialUploads=[];gatewayCalls.length=0
+  const agentVideo=createGenerateVideoTool(fakeCtx,fastConfig,store)
+  await agentVideo.execute({prompt:'agent first and last frame',model:'bytedance/doubao-seedance-2.5-flash',firstFramePath:seven,lastFramePath:six,wait:false},{signal:undefined,agent:{}})
+  assert.equal(officialUploads.length,2)
+  const videoPost=gatewayCalls.find(call=>call.path==='/videos')
+  assert.ok(videoPost.body.first_frame.startsWith('https:')&&videoPost.body.last_frame.startsWith('https:'))
+  assert.equal(videoPost.body.watermark,false)
+  // All files must be preflighted before the first upload.
+  const bad = join(workspaceDir,'bad.png')
+  await writeFile(bad, 'invalid')
+  officialUploads=[]
+  await assert.rejects(()=>prepare([seven,bad]),/图片|素材/)
+  assert.equal(officialUploads.length,0)
 
   // =========================================================================
   // FIX 03: Media content validation, atomic temp cleanup, & video download-only retry preserving taskId
@@ -695,12 +699,13 @@ try {
 
   // Now retry download-only (`POST /nodes/:id/retry-download`) with valid MP4!
   videoContentMode = 'redirect-valid'
-  const retryRes = await callRoute('POST', `/nodes/${vidDraft.node.id}/retry-download`, {})
+  const retryRes = await callRoute('POST', `/nodes/${vidDraft.node.id}/retry-download`, {}, { 'x-lyrouter-session': 'chat-B' })
   assert.equal(retryRes.status, 202)
   await new Promise(r => setTimeout(r, 180))
   const recoveredNode = store.getNode(vidDraft.node.id)
   assert.equal(recoveredNode.status, 'completed')
   assert.ok(recoveredNode.filePath && recoveredNode.filePath.endsWith('.mp4'))
+  assert.equal(dirname(recoveredNode.filePath),join(chatB,'outputs/lyrouter'))
   const postVideoCount = gatewayCalls.filter(c => c.method === 'POST' && c.path === '/videos').length
   assert.equal(postVideoCount, 1, 'Fix 03: Download-only retry MUST NOT re-call POST /v1/videos!')
 
@@ -880,6 +885,45 @@ try {
   const tinyPngPath = join(workspaceDir, 'tiny-extra.png')
   await writeFile(tinyPngPath, VALID_PNG)
 
+  // A retained right tab must never follow another session's latest Agent request.
+  {
+    const a = { 'x-lyrouter-session': 'chat-A' }
+    const b = { 'x-lyrouter-session': 'chat-B' }
+    const out = dir => join(dir, 'outputs/lyrouter')
+    const pathFor = async headers => (await callRoute('GET', '/storage', undefined, headers)).json().effectiveDir
+    const before = releasedObservations
+    assert.deepEqual(await Promise.all([pathFor(a), pathFor(b)]), [out(chatA), out(chatB)])
+    assert.equal(releasedObservations, before + 1)
+    assert.equal(await pathFor({'x-lyrouter-session':'/tmp/not-a-session'}), out(workspaceDir))
+    const submitted = (await callRoute('POST','/tasks/image',{prompt:'workspace',model:'google/gemini-3.1-flash-image'},a)).json()
+    store.setWorkspaceDir(chatB)
+    try {
+      assert.equal(await pathFor({}),out(workspaceDir))
+      const done = await waitNodeTerminal(submitted.node.id)
+      assert.equal(done.status, 'completed', done.error)
+      assert.equal(dirname(done.filePath),out(chatA))
+      assert.equal(dirname(done.relativePath),join('outputs','lyrouter'))
+      assert.deepEqual(await readFile(done.filePath), VALID_PNG)
+      const body = {dataUri:'data:image/png;base64,' + VALID_PNG.toString('base64')}
+      const imported = (await callRoute('POST','/upload',body,b)).json()
+      assert.equal(dirname(imported.node.filePath),out(chatB))
+      const fixed=join(tempRoot,'fixed')
+      await callRoute('POST','/storage',{mode:'custom',customDir:fixed,separateByType:true},a)
+      assert.equal(await pathFor(b),fixed)
+      const frame = (await callRoute('POST','/upload',{...body,source:'frame-capture'},b)).json()
+      assert.equal(dirname(frame.node.filePath),join(fixed,'images'))
+      await callRoute('POST','/storage',{mode:'workspace',separateByType:false,customDir:''},a)
+      const profile=join(process.env.DSH_HOME,'profiles','desktop')
+      const { describeStorageStatus } = await import(join(ROOT,'dist/storage-config.js'))
+      const fallback = await describeStorageStatus(profile,'outputs/lyrouter')
+      assert.equal(fallback.workspaceFallback,true)
+      assert.equal(fallback.effectiveDir,join(process.env.HOME,'Pictures','LYRouter'))
+    } finally {
+      store.setWorkspaceDir(workspaceDir)
+    }
+    console.log('Session workspace, generated image, video retry, local import, custom folders and fallback passed')
+  }
+
   // A1: Canvas route legacy draft with both top-level size and extraParams.size (generate + edit)
   for (const [tier, oldSize, newSize] of [
     ['1K', '1584x672', '1344x576'],
@@ -935,192 +979,42 @@ try {
     assert.equal(gatewayCalls[prev + 2].body.size, '1584x672')
   }
 
-  // B1: 2 reference images -> remove 1 of them via Agent disconnect_edge -> 409, 0 uploads, 0 model POSTs
-  const canvasActionTool = createCanvasActionTool(fakeCtx, fastConfig, store)
-  await saveImageHostConfig(fakeCtx, { provider: 'free-temp', uploadMode: 'always-host' }, undefined, fastConfig.imageHost)
+  // Mutating the graph during a real upload must stop model submission.
+  await saveImageHostConfig(fakeCtx, { provider:'lyrouter-assets', uploadMode:'always-host' })
   {
-    const src1 = await store.upsertNode({
-      id: store.createNodeId('img'),
-      kind: 'image',
-      status: 'completed',
-      prompt: 's1',
-      model: 'local-upload',
-      params: {},
-      filePaths: [tinyPngPath],
-      selectedIndex: 0,
-      source: 'upload',
-      position: { x: 0, y: 0 },
-      createdAt: Date.now(),
-    })
-    const src2 = await store.upsertNode({
-      id: store.createNodeId('img'),
-      kind: 'image',
-      status: 'completed',
-      prompt: 's2',
-      model: 'local-upload',
-      params: {},
-      filePaths: [tinyPngPath],
-      selectedIndex: 0,
-      source: 'upload',
-      position: { x: 0, y: 0 },
-      createdAt: Date.now(),
-    })
-    const draft = (await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'two refs remove one',
-      params: {},
-      connectFrom: [
-        { sourceNodeId: src1.id, role: 'edit_source' },
-        { sourceNodeId: src2.id, role: 'edit_extra' },
-      ],
-    })).json()
-    await callRoute('POST', `/nodes/${draft.node.id}/run`, {
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'two refs remove one',
-      params: {},
-    })
-    const pending = await waitNodeTerminal(draft.node.id)
-    assert.equal(pending.errorCode, 'IMAGE_HOST_CONSENT_REQUIRED')
-    const planId = (await callRoute('GET', `/nodes/${draft.node.id}/host-plan`)).json().plan.planId
-
-    await canvasActionTool.execute({ action: 'disconnect_edge', edgeId: draft.edges[1].id }, mockExec)
-    const upBefore = tmpfilesUploads.length
-    const reqBefore = gatewayCalls.length
-    const dec = await callRoute('POST', `/nodes/${draft.node.id}/host-decision`, {
-      decision: 'approve',
-      planId,
-    })
-    assert.equal(dec.status, 409)
-    assert.equal(tmpfilesUploads.length, upBefore)
-    assert.equal(gatewayCalls.length, reqBefore)
+    const draft = (await callRoute('POST','/nodes/draft',{kind:'image',model:'alibaba/qwen-image-2.0',prompt:'race',connectFrom:[{sourceNodeId:nodeA.id,role:'edit_source'}]})).json()
+    const before=gatewayCalls.length
+    assetUploadHook=async()=>{await store.deleteEdge(draft.edges[0].id)}
+    try {
+      await callRoute('POST',`/nodes/${draft.node.id}/run`,{prompt:'race'})
+      const terminal=await waitNodeTerminal(draft.node.id)
+      assert.equal(terminal.status,'failed')
+      assert.match(terminal.error,/参考素材或托管配置已变化/)
+      assert.equal(gatewayCalls.length,before)
+    } finally {assetUploadHook=undefined}
   }
-
-  // B2: Single source -> 2 targets + 1 unrelated target; deleting source invalidates BOTH fan-out targets but leaves unrelated target valid!
+  // Cancel while the first hosted file is in flight. No remaining upload or model POST.
   {
-    const sharedSrc = await store.upsertNode({
-      id: store.createNodeId('img'),
-      kind: 'image',
-      status: 'completed',
-      prompt: 'shared',
-      model: 'local-upload',
-      params: {},
-      filePaths: [tinyPngPath],
-      selectedIndex: 0,
-      source: 'upload',
-      position: { x: 0, y: 0 },
-      createdAt: Date.now(),
-    })
-    const otherSrc = await store.upsertNode({
-      id: store.createNodeId('img'),
-      kind: 'image',
-      status: 'completed',
-      prompt: 'other',
-      model: 'local-upload',
-      params: {},
-      filePaths: [tinyPngPath],
-      selectedIndex: 0,
-      source: 'upload',
-      position: { x: 0, y: 0 },
-      createdAt: Date.now(),
-    })
-    const t1 = (await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'fanout 1',
-      params: {},
-      connectFrom: [{ sourceNodeId: sharedSrc.id, role: 'edit_source' }],
+    const draft = (await callRoute('POST','/nodes/draft',{
+      kind:'image',model:'alibaba/qwen-image-2.0',prompt:'cancel upload',
+      connectFrom:[{sourceNodeId:nodeA.id,role:'edit_source'},{sourceNodeId:nodeB.id,role:'edit_extra'}],
     })).json().node
-    const t2 = (await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'fanout 2',
-      params: {},
-      connectFrom: [{ sourceNodeId: sharedSrc.id, role: 'edit_source' }],
-    })).json().node
-    const t3 = (await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'unrelated 3',
-      params: {},
-      connectFrom: [{ sourceNodeId: otherSrc.id, role: 'edit_source' }],
-    })).json().node
-
-    for (const t of [t1, t2, t3]) {
-      await callRoute('POST', `/nodes/${t.id}/run`, { model: t.model, prompt: t.prompt, params: {} })
-      const p = await waitNodeTerminal(t.id)
-      assert.equal(p.errorCode, 'IMAGE_HOST_CONSENT_REQUIRED')
+    officialUploads=[]
+    const before=gatewayCalls.length
+    assetUploadHook=async()=>{
+      const cancel=await callRoute('POST',`/nodes/${draft.id}/cancel`)
+      assert.equal(cancel.json().cancelled,true)
     }
-    const p1 = (await callRoute('GET', `/nodes/${t1.id}/host-plan`)).json().plan.planId
-    const p2 = (await callRoute('GET', `/nodes/${t2.id}/host-plan`)).json().plan.planId
-    const p3 = (await callRoute('GET', `/nodes/${t3.id}/host-plan`)).json().plan.planId
-
-    await canvasActionTool.execute({ action: 'delete_node', nodeId: sharedSrc.id, deleteFiles: false }, mockExec)
-
-    const upBefore = tmpfilesUploads.length
-    const reqBefore = gatewayCalls.length
-    assert.equal((await callRoute('POST', `/nodes/${t1.id}/host-decision`, { decision: 'approve', planId: p1 })).status, 409)
-    assert.equal((await callRoute('POST', `/nodes/${t2.id}/host-decision`, { decision: 'approve', planId: p2 })).status, 409)
-    assert.equal(tmpfilesUploads.length, upBefore)
-    assert.equal(gatewayCalls.length, reqBefore)
-
-    // Unrelated target t3 MUST still succeed!
-    const ok3 = await callRoute('POST', `/nodes/${t3.id}/host-decision`, { decision: 'approve', planId: p3 })
-    assert.equal(ok3.status, 202)
-    const done3 = await waitNodeTerminal(t3.id)
-    assert.equal(done3.status, 'completed')
-    assert.equal(tmpfilesUploads.length, upBefore + 1)
-    assert.equal(gatewayCalls.length, reqBefore + 1)
-    assert.equal(gatewayCalls.at(-1).path, '/images/edits')
+    try {
+      assert.equal((await callRoute('POST',`/nodes/${draft.id}/run`,{prompt:'cancel upload'})).status,202)
+      const terminal=await waitNodeTerminal(draft.id)
+      assert.equal(terminal.status,'failed')
+      for(let i=0;i<50&&store.hasActiveTask(draft.id);i++) await new Promise(resolve=>setTimeout(resolve,10))
+      assert.equal(store.hasActiveTask(draft.id),false)
+      assert.equal(officialUploads.length,1)
+      assert.equal(gatewayCalls.length,before)
+    } finally {assetUploadHook=undefined}
   }
-
-  // B3: Post-202 immediate disconnect race guard (Layer 2 catches mutation even AFTER 202 returned!)
-  {
-    const raceSrc = await store.upsertNode({
-      id: store.createNodeId('img'),
-      kind: 'image',
-      status: 'completed',
-      prompt: 'race',
-      model: 'local-upload',
-      params: {},
-      filePaths: [tinyPngPath],
-      selectedIndex: 0,
-      source: 'upload',
-      position: { x: 0, y: 0 },
-      createdAt: Date.now(),
-    })
-    const draft = (await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'post-approve race',
-      params: {},
-      connectFrom: [{ sourceNodeId: raceSrc.id, role: 'edit_source' }],
-    })).json()
-    await callRoute('POST', `/nodes/${draft.node.id}/run`, {
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'post-approve race',
-      params: {},
-    })
-    const pending = await waitNodeTerminal(draft.node.id)
-    assert.equal(pending.errorCode, 'IMAGE_HOST_CONSENT_REQUIRED')
-    const planId = (await callRoute('GET', `/nodes/${draft.node.id}/host-plan`)).json().plan.planId
-
-    const upBefore = tmpfilesUploads.length
-    const reqBefore = gatewayCalls.length
-    const approved = await callRoute('POST', `/nodes/${draft.node.id}/host-decision`, {
-      decision: 'approve',
-      planId,
-    })
-    assert.equal(approved.status, 202)
-    // Immediately disconnect the sole edge BEFORE background task finishes setup awaits!
-    await store.deleteEdge(draft.edges[0].id)
-    const endNode = await waitNodeTerminal(draft.node.id)
-    assert.equal(endNode.status, 'failed')
-    assert.match(endNode.error ?? '', /参考素材已变化/)
-    assert.equal(tmpfilesUploads.length, upBefore, 'Post-202 disconnect must upload 0 files')
-    assert.equal(gatewayCalls.length, reqBefore, 'Post-202 disconnect must submit 0 model POSTs')
-  }
-
   // B4: Normal standalone text-to-image (0 refs, no approvedGrant) still works unaffected
   {
     const t2i = (await callRoute('POST', '/nodes/draft', {
@@ -1148,64 +1042,6 @@ try {
   // 3) Agent lyrouter_query_video_task recovery clears stale node error & errorCode (wait=false & wait=true)
   // 4) Video retry-download encountering HTTP 503 preserves VIDEO_DOWNLOAD_FAILED & taskId
   // =========================================================================
-
-  // 1) Cancel plan guards (3 checks)
-  {
-    const src = await store.upsertNode({
-      id: store.createNodeId('img'),
-      kind: 'image',
-      status: 'completed',
-      prompt: 'cancel-src',
-      model: 'local-upload',
-      params: {},
-      filePaths: [tinyPngPath],
-      selectedIndex: 0,
-      source: 'upload',
-      position: { x: 0, y: 0 },
-      createdAt: Date.now(),
-    })
-    const draft = (await callRoute('POST', '/nodes/draft', {
-      kind: 'image',
-      model: 'alibaba/qwen-image-2.0',
-      prompt: 'cancel guard test',
-      params: {},
-      connectFrom: [{ sourceNodeId: src.id, role: 'edit_source' }],
-    })).json().node
-    await callRoute('POST', `/nodes/${draft.id}/run`, { model: draft.model, prompt: draft.prompt, params: {} })
-    const paused = await waitNodeTerminal(draft.id)
-    assert.equal(paused.errorCode, 'IMAGE_HOST_CONSENT_REQUIRED')
-    const activePlanId = (await callRoute('GET', `/nodes/${draft.id}/host-plan`)).json().plan.planId
-
-    // 1a. Missing planId on cancel -> 400, active plan still alive!
-    const noPlanCancel = await callRoute('POST', `/nodes/${draft.id}/host-decision`, { decision: 'cancel' })
-    assert.equal(noPlanCancel.status, 400)
-    assert.equal((await callRoute('GET', `/nodes/${draft.id}/host-plan`)).status, 200)
-
-    // Approve and complete node
-    const approved = await callRoute('POST', `/nodes/${draft.id}/host-decision`, {
-      decision: 'approve',
-      planId: activePlanId,
-    })
-    assert.equal(approved.status, 202)
-    const completed = await waitNodeTerminal(draft.id)
-    assert.equal(completed.status, 'completed')
-
-    // 1b. Late cancel after completion -> 409 and node MUST remain completed!
-    const lateCancel = await callRoute('POST', `/nodes/${draft.id}/host-decision`, {
-      decision: 'cancel',
-      planId: activePlanId,
-    })
-    assert.equal(lateCancel.status, 409)
-    assert.equal(store.getNode(draft.id).status, 'completed')
-
-    // 1c. Expired/nonexistent planId cancel -> 409 and node untouched!
-    const bogusCancel = await callRoute('POST', `/nodes/${draft.id}/host-decision`, {
-      decision: 'cancel',
-      planId: 'plan_expired_does_not_exist',
-    })
-    assert.equal(bogusCancel.status, 409)
-    assert.equal(store.getNode(draft.id).status, 'completed')
-  }
 
   // 2) Media-less shell files (PNG without IDAT, MP4 without mdat)
   {
@@ -1370,24 +1206,6 @@ try {
     assert.equal(gatewayCalls.filter(c => c.method === 'POST' && c.path === '/videos').length, postBefore + 1)
   }
 
-  // 6) tmpfiles.org signed download URL extractor (real 2026 token URL + strict cross-site/missing rejection)
-  {
-    const viewerUrl = 'https://tmpfiles.org/w4AICzyfLLSO/probe.png'
-    const absHtml = '<a href="https://tmpfiles.org/dl/1797247588.5a4d8b780f9aa464/w4AICzyfLLSO/probe.png">dl</a>'
-    assert.equal(
-      extractTmpfilesSignedDownloadUrl(absHtml, viewerUrl),
-      'https://tmpfiles.org/dl/1797247588.5a4d8b780f9aa464/w4AICzyfLLSO/probe.png',
-    )
-    const relHtml = '<a href="/dl/1797247588.reltoken99/w4AICzyfLLSO/probe.png">dl</a>'
-    assert.equal(
-      extractTmpfilesSignedDownloadUrl(relHtml, viewerUrl),
-      'https://tmpfiles.org/dl/1797247588.reltoken99/w4AICzyfLLSO/probe.png',
-    )
-    const evilHtml = '<a href="https://evil.example/dl/1797247588.sig/w4AICzyfLLSO/probe.png">dl</a>'
-    assert.throws(() => extractTmpfilesSignedDownloadUrl(evilHtml, viewerUrl), /签名直链/)
-    assert.throws(() => extractTmpfilesSignedDownloadUrl('<html>no link</html>', viewerUrl), /签名直链/)
-  }
-
   // =========================================================================
   // D-01, D-02, D-03 REGRESSION SUITE:
   // D-01: Provider switch omitting uploadMode preserves data-uri-only / always-host without inheriting secrets
@@ -1398,7 +1216,7 @@ try {
     const hostTool = createConfigureImageHostTool(fakeCtx, fastConfig, store)
 
     // D-01a: free-temp(data-uri-only) -> oss/cos/s3/none/free-temp omitting uploadMode preserves data-uri-only & 0 uploads!
-    await hostTool.execute({ action: 'configure', provider: 'free-temp', uploadMode: 'data-uri-only' }, mockExec)
+    await hostTool.execute({ action: 'configure', provider: 'lyrouter-assets', uploadMode: 'data-uri-only' }, mockExec)
     const ossSwitched = await hostTool.execute(
       {
         action: 'configure',
@@ -1437,7 +1255,7 @@ try {
     assert.equal(cosSwitched.hasSecret, false, 'Switching provider MUST NOT inherit old provider secret')
     assert.equal(cosSwitched.configured, false)
 
-    // D-01c: Explicit uploadMode override ('always-host') works and persists when switching to 'none' or 'free-temp'
+    // D-01c: Explicit uploadMode override ('always-host') works and persists when switching to 'none' or 'lyrouter-assets'
     const alwaysHostOss = await hostTool.execute(
       {
         action: 'configure',
@@ -1453,7 +1271,7 @@ try {
     assert.equal(alwaysHostOss.uploadMode, 'always-host')
     const noneKeepAlways = await hostTool.execute({ action: 'configure', provider: 'none' }, mockExec)
     assert.equal(noneKeepAlways.uploadMode, 'always-host')
-    const freeKeepAlways = await hostTool.execute({ action: 'configure', provider: 'free-temp' }, mockExec)
+    const freeKeepAlways = await hostTool.execute({ action: 'configure', provider: 'lyrouter-assets' }, mockExec)
     assert.equal(freeKeepAlways.uploadMode, 'always-host')
 
     // D-02 & D-03 static + functional checks on PromptDock.tsx & App.tsx

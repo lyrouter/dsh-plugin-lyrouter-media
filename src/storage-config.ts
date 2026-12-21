@@ -25,6 +25,7 @@ export interface StoragePresetItem {
 }
 
 export interface StorageStatusSnapshot {
+  workspaceFallback?: boolean
   mode: MediaStorageMode
   customDir?: string
   workspaceSubDir: string
@@ -183,6 +184,7 @@ export async function resolveEffectiveMediaSaveTarget(options: {
   rootDir: string
   outputSubDir: string
   effectiveDir: string
+  workspaceFallback?: boolean
 }> {
   const settings = await loadMediaStorageSettings(options.defaultOutputDir)
   const typeSub =
@@ -200,6 +202,15 @@ export async function resolveEffectiveMediaSaveTarget(options: {
   }
 
   const rootDir = resolve(options.sessionWorkspaceDir)
+  // In a standalone desktop panel the process cwd can be the package profile.
+  // Never silently save a user's media with the host's dependencies.
+  if (dirname(rootDir) === resolve(getDshHomeDir(), 'profiles')) {
+    const pictures = join(homedir(), 'Pictures', 'LYRouter')
+    return {
+      settings, rootDir: pictures, outputSubDir: typeSub || '.',
+      effectiveDir: join(pictures, typeSub), workspaceFallback: true,
+    }
+  }
   const outputSubDir = typeSub
     ? join(settings.workspaceSubDir || options.defaultOutputDir, typeSub)
     : settings.workspaceSubDir || options.defaultOutputDir
@@ -221,6 +232,7 @@ export async function describeStorageStatus(
     workspaceSubDir: target.settings.workspaceSubDir,
     separateByType: target.settings.separateByType,
     effectiveDir: target.effectiveDir,
+    ...(target.workspaceFallback ? { workspaceFallback: true } : {}),
     platform: process.platform,
     presets: getStoragePresets(),
   }

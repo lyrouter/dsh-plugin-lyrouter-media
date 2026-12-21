@@ -5,7 +5,7 @@ export type ImageHostProviderType =
   | 's3'
   | 'r2'
   | 'webhook'
-  | 'free-temp'
+  | 'lyrouter-assets'
 
 export type ReferenceUploadMode = 'auto' | 'always-host' | 'data-uri-only'
 
@@ -16,7 +16,7 @@ export type S3AddressingStyle = 'virtual-hosted' | 'path'
 export interface ImageHostConfig {
   /** Schema version for idempotent migration (v2 separates OSS/COS/R2/S3 & removes ImgBB/SM.MS/LskyPro). */
   schemaVersion?: 2
-  /** Selected reference asset hosting adapter. Defaults to 'none' (direct submit, no silent third-party uploads). */
+  /** Selected reference asset hosting adapter. Defaults to the official LYRouter asset service. */
   provider: ImageHostProviderType
   /** Strategy when local reference files are passed to edit/video endpoints. */
   uploadMode: ReferenceUploadMode
@@ -76,7 +76,7 @@ export interface LyRouterMediaConfig {
 
 export const DEFAULT_IMAGE_HOST_CONFIG: ImageHostConfig = {
   schemaVersion: 2,
-  provider: 'none',
+  provider: 'lyrouter-assets',
   uploadMode: 'auto',
   accessMode: 'signed-get',
   signedUrlTtlSeconds: 3600,
@@ -95,14 +95,15 @@ export const DEFAULT_CONFIG: LyRouterMediaConfig = {
 
 export function resolveConfig(raw?: Partial<LyRouterMediaConfig>): LyRouterMediaConfig {
   const rawHost = raw?.imageHost as Record<string, unknown> | undefined
-  const rawProvider = typeof rawHost?.provider === 'string' ? rawHost.provider.trim() : 'none'
-  const validProviders = new Set<string>(['none', 'oss', 'cos', 's3', 'r2', 'webhook', 'free-temp'])
+  const legacyTemp = rawHost?.provider === 'free-temp'
+  const rawProvider = legacyTemp ? 'lyrouter-assets' : typeof rawHost?.provider === 'string' ? rawHost.provider.trim() : rawHost ? 'none' : 'lyrouter-assets'
+  const validProviders = new Set<string>(['none', 'oss', 'cos', 's3', 'r2', 'webhook', 'lyrouter-assets'])
   const provider: ImageHostProviderType = validProviders.has(rawProvider)
     ? (rawProvider as ImageHostProviderType)
     : 'none'
   const rawMode = typeof rawHost?.uploadMode === 'string' ? rawHost.uploadMode.trim() : 'auto'
   const uploadMode: ReferenceUploadMode =
-    rawMode === 'always-host' || rawMode === 'data-uri-only' ? rawMode : 'auto'
+    rawMode === 'data-uri-only' || (rawMode === 'always-host' && !legacyTemp) ? rawMode : 'auto'
 
   return {
     defaultImageModel: raw?.defaultImageModel?.trim() || DEFAULT_CONFIG.defaultImageModel,

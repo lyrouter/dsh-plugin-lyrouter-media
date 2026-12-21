@@ -886,8 +886,21 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
   const raw = Array.isArray(model.supported_params) ? [...model.supported_params] : []
   if (raw.length > 0) return raw
   return isVideo
-    ? ['prompt', 'seconds', 'size', 'ratio', 'first_frame', 'last_frame', 'reference_image', 'watermark']
-    : ['prompt', 'size', 'n', 'watermark']
+    ? ['prompt', 'seconds', 'size', 'ratio', 'first_frame', 'last_frame', 'reference_image']
+    : ['prompt', 'size', 'n']
+}
+
+/** Resolve the current model contract's one optional watermark field. */
+export function applyWatermark(
+  payload: Record<string, unknown>, model: string, isVideo: boolean,
+  explicit: unknown, extra?: Record<string, unknown>, supported?: readonly string[],
+): void {
+  const params = getOfficialGatewayParams({ id: model, supported_params: supported ? [...supported] : undefined }, isVideo)
+  const field = params.includes('aigc_watermark') ? 'aigc_watermark' : params.includes('watermark') ? 'watermark' : undefined
+  const choice = typeof explicit === 'boolean' ? explicit : field ? extra?.[field] : undefined
+  delete payload.watermark
+  delete payload.aigc_watermark
+  if (field) payload[field] = typeof choice === 'boolean' ? choice : false
 }
 
 /** Known field definitions keyed by LYRouter official gateway parameter name. */
@@ -1132,14 +1145,14 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
     case 'task':
       return {
         key: 'task',
-        label: '任务: 常规生图/改图',
+        label: '常规生成',
         tier: 'primary',
         control: 'select',
         options: [
-          { value: 'UPSCALE', label: '直接超分 (UPSCALE)' },
-          { value: 'SVG_LAYERING', label: '分层矢量 (SVG)' },
+          { value: 'UPSCALE', label: '高清超分' },
+          { value: 'SVG_LAYERING', label: '矢量分层 (SVG)' },
         ],
-        description: 'Nano Banana 3 专属任务模式（UPSCALE 超分需连入参考图，自动省略提示词与比例）',
+        description: '选择任务模式。高清超分需要参考图，沿用原图比例，无需填写提示词。',
       }
     case 'omni_reference_task_type':
       return {

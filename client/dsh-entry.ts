@@ -8,9 +8,25 @@ const TAB_ID = 'dsh-plugin-lyrouter-media'
 const TAB_KIND = 'lyrouter-studio'
 
 interface DshSidebarRightLike {
+  mounted?: { getSnapshot(): string | undefined }
+  openTab?: (kind: string) => void
+  openTabFromTarget?: (kind: string, target: unknown) => void
   focusedTarget?: (el?: Element | null) => unknown
   commandTarget?: (el?: Element | null) => unknown
   toggleFullscreen?: (target: unknown) => void
+}
+
+interface Layout {
+  panelInfo: { getSnapshot(): { activePanelId: string | null } }
+  selectPanel(id: string | null): void
+}
+
+interface SessionUI {
+  adapter?: { current?: { getSnapshot(): { key?: string } | undefined } }
+}
+
+interface PluginNavigation {
+  openBundle: (name: string) => void
 }
 
 function StudioIcon({ size = 18, className }: { size?: number; className?: string }): React.ReactElement {
@@ -36,31 +52,44 @@ function StudioIcon({ size = 18, className }: { size?: number; className?: strin
 
 function createStudioFrameComponent(
   getSidebarRight: () => DshSidebarRightLike | undefined,
+  mainPanel = false,
+  getNavigation?: () => PluginNavigation | undefined,
+  currentSession?: () => string | undefined,
 ): React.ComponentType<Record<string, unknown>> {
-  return function LyRouterStudioFrame(): React.ReactElement {
-    const studioUrl =
+  return function LyRouterStudioFrame(props = {}): React.ReactElement {
+    const studioBase =
       typeof window !== 'undefined' && window.location.protocol !== 'file:'
         ? '/api/lyrouter-media/studio'
         : 'http://127.0.0.1:3842/api/lyrouter-media/studio'
 
+    // Harness retains inactive tabs. Bind the frame to its owner, not the last focused chat.
+    const sessionId = typeof props.sessionId === 'string' ? props.sessionId : currentSession?.()
+    const studioUrl = studioBase + (mainPanel ? '?mode=main' : '?mode=right')
+      + (sessionId ? '&sessionId=' + encodeURIComponent(sessionId) : '')
     const iframeRef = React.useRef<HTMLIFrameElement | null>(null)
 
     React.useEffect(() => {
       const iframeEl = iframeRef.current
       if (!iframeEl) return
 
-      const panelEl = iframeEl.closest('[data-sidebar-right-panel]') as HTMLElement | null
+      const panelEl = mainPanel ? null : iframeEl.closest('[data-sidebar-right-panel]') as HTMLElement | null
+      const iframeOrigin = new URL(studioUrl, window.location.href).origin
+      let intersecting = true
       const postCurrentState = () => {
+        iframeEl.contentWindow?.postMessage({ type: 'lyrouter:host-state', visible: intersecting && iframeEl.getClientRects().length > 0 && iframeEl.offsetWidth > 0 && iframeEl.offsetHeight > 0, canNavigate: Boolean(getNavigation?.()) }, iframeOrigin)
+        // The main canvas owns native fullscreen. A sidebar state message
+        // would reset its button on visibility changes or state queries.
+        if (mainPanel) return
         const isFs = panelEl?.dataset.sidebarRightPanel === 'fullscreen'
         iframeEl.contentWindow?.postMessage(
           { type: 'lyrouter:fullscreen-state', fullscreen: isFs },
-          '*',
+          iframeOrigin,
         )
       }
 
       // Sync live fullscreen state whenever user clicks either DSH's native [⛶] button or Studio's button
       let observer: MutationObserver | undefined
-      if (panelEl && typeof MutationObserver !== 'undefined') {
+      if (!mainPanel && panelEl && typeof MutationObserver !== 'undefined') {
         observer = new MutationObserver(postCurrentState)
         observer.observe(panelEl, {
           attributes: true,
@@ -68,15 +97,19 @@ function createStudioFrameComponent(
         })
       }
 
+      const visibility = new IntersectionObserver(entries => { intersecting = entries[0]?.isIntersecting === true; postCurrentState() })
+      visibility.observe(iframeEl)
       const onLoad = () => postCurrentState()
       iframeEl.addEventListener('load', onLoad)
 
       const onMessage = (ev: MessageEvent) => {
         const iframeWin = iframeEl.contentWindow
-        if (!iframeWin || ev.source !== iframeWin) return
+        if (!iframeWin || ev.source !== iframeWin || ev.origin !== iframeOrigin) return
         const data = ev.data as { type?: string; fullscreen?: boolean } | null
         if (!data) return
 
+        if (data.type === 'lyrouter:open-plugin') { getNavigation?.()?.openBundle(TAB_ID); return }
+        if (mainPanel && data.type === 'lyrouter:set-fullscreen') return
         if (data.type === 'lyrouter:query-fullscreen') {
           postCurrentState()
           return
@@ -124,10 +157,11 @@ function createStudioFrameComponent(
       window.addEventListener('message', onMessage)
       return () => {
         observer?.disconnect()
+        visibility.disconnect()
         iframeEl.removeEventListener('load', onLoad)
         window.removeEventListener('message', onMessage)
       }
-    }, [])
+    }, [studioUrl])
 
     return React.createElement('iframe', {
       ref: iframeRef,
@@ -156,9 +190,57 @@ function LyRouterStudioTitle(): React.ReactElement {
 }
 
 export function apply(ctx: Context): void {
+  // Cordis rejects direct property access for services outside inject. Resolve
+  // optional controllers on demand, including after a host plugin reload.
+  const services = ctx as unknown as {
+    get(name: 'pluginNavigation'): PluginNavigation | undefined
+    get(name: 'sidebarRight'): DshSidebarRightLike | undefined
+    get(name: 'layout'): Layout | undefined
+    get(name: 'uiSession'): SessionUI | undefined
+  }
+  const getNavigation = () => services.get('pluginNavigation')
+  const currentSession = () => services.get('uiSession')?.adapter?.current?.getSnapshot()?.key
   const StudioFrame = createStudioFrameComponent(
-    () => (ctx as unknown as { sidebarRight?: DshSidebarRightLike }).sidebarRight,
+    () => services.get('sidebarRight'), false, getNavigation, currentSession,
   )
+  const MainFrame = createStudioFrameComponent(() => undefined, true, getNavigation, currentSession)
+
+  // The panel list selects a global main panel. Restore the current conversation
+  // before asking Harness to open its single-instance Studio tab.
+  let standalone = false
+  let navigation = 0
+  function MainEntry(): React.ReactElement | null {
+    const layout = services.get('layout')
+    const right = services.get('sidebarRight')
+    const id = currentSession()
+    const redirect = !standalone && id && layout?.selectPanel && layout.panelInfo && right?.openTab
+    React.useLayoutEffect(() => {
+      if (!redirect || !layout || !right || layout.panelInfo.getSnapshot().activePanelId !== TAB_ID) return
+      const request = ++navigation
+      layout.selectPanel(null)
+      const open = (attempt: number) => {
+        if (request !== navigation || layout.panelInfo.getSnapshot().activePanelId !== null || currentSession() !== id) return
+        try {
+          if (!right.mounted || right.mounted.getSnapshot() === id) {
+            const target = right.commandTarget?.(null)
+            if (target && right.openTabFromTarget) right.openTabFromTarget(TAB_KIND, target)
+            else right.openTab!(TAB_KIND)
+            return
+          }
+          if (attempt < 3) { requestAnimationFrame(() => open(attempt + 1)); return }
+        } catch {
+          // Some older hosts expose the controller without a usable session surface.
+        }
+        standalone = true
+        layout.selectPanel(TAB_ID)
+      }
+      open(0)
+    }, [redirect, layout, right, id])
+    React.useEffect(() => {
+      if (!redirect) return () => { standalone = false }
+    }, [redirect])
+    return redirect ? null : React.createElement(MainFrame, { sessionId: id })
+  }
 
   const sidebarRightTabs = (ctx as unknown as {
     sidebarRightTabs?: {
@@ -189,8 +271,8 @@ export function apply(ctx: Context): void {
             id: 'lyrouter-studio-entry',
             order: 40,
             icon: StudioIcon,
-            title: () => 'LYRouter 多模态画布',
-            description: () => '无限画布文生图、改图、生视频、个性化参数与图床管理',
+            title: () => 'LYRouter Studio',
+            description: () => 'AI 生图、改图与视频创作',
           },
         ],
       }),
@@ -199,6 +281,11 @@ export function apply(ctx: Context): void {
 
   if (slots && typeof slots.register === 'function') {
     if (typeof slots.inject === 'function') {
+      ctx.effect(() => slots.inject('main', () => {
+        const disposeMain = slots.register({ name: 'main', key: TAB_ID }, MainEntry)
+        const disposeEntry = slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: TAB_ID, order: 20, label: () => 'LYRouter Studio' }, StudioIcon))
+        return () => { navigation++; disposeEntry(); disposeMain() }
+      }))
       ctx.effect(() =>
         slots.inject('sidebar.right.pane.tab', () =>
           slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, StudioFrame),

@@ -1,6 +1,11 @@
+import { resolveStudioWorkspace } from './workspace.js'
+import { checkPluginLatestVersion } from './version-check.js'
 import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+import { Transform } from 'node:stream'
+import { inspectMediaFile } from '../media-inspection.js'
+import { readFile, stat, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { basename, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,27 +24,25 @@ import {
 } from '../canvas-store.js'
 import {
   LYROUTER_PLUGIN_VERSION,
+  resolvePromptEnhancePreset,
+  isVideoTerminalFailure,
+  videoTaskProgress,
+  invalidateModelCatalog,
   LyRouterClient,
-  VideoDownloadError,
-  VideoTaskTerminalError,
 } from '../client.js'
+import { canRecoverVideo, videoFailurePatch } from '../video-recovery.js'
 import type { LyRouterMediaConfig } from '../config.js'
 import {
-  defaultHostConsentManager,
   describeImageHostStatus,
   HostAdapterError,
-  HostConsentManager,
-  ImageHostConsentRequiredError,
   ImageHostRequiredError,
   loadEffectiveImageHostState,
   redactSensitiveUrls,
   saveImageHostConfig,
   testImageHostConnectivity,
-  type ApprovedUploadGrant,
 } from '../image-host.js'
 import {
   enrichUpstreamReferenceError,
-  LyRouterApiError,
   prepareImageEditGroup,
   prepareVideoReferences,
   ReferenceContractError,
@@ -50,6 +53,7 @@ import {
   prepareOutputFilePath,
   resolveImageReference,
   saveBufferToFile,
+  validateVideoFile, validateImageBuffer,
 } from '../storage.js'
 import {
   describeStorageStatus,
@@ -61,89 +65,6 @@ import {
 } from '../storage-config.js'
 
 const PREFIX = '/api/lyrouter-media'
-const PLUGIN_PACKAGE_NAME = 'dsh-plugin-lyrouter-media'
-const PLUGIN_VERSION = LYROUTER_PLUGIN_VERSION
-
-interface VersionCheckCache {
-  expiresAt: number
-  payload: {
-    currentVersion: string
-    latestVersion: string
-    hasUpdate: boolean
-    registry?: string
-  }
-}
-
-let VERSION_CHECK_CACHE: VersionCheckCache | undefined
-
-function compareSemver(a: string, b: string): number {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/i, '')
-      .split('-')[0]!
-      .split('.')
-      .map(n => Number.parseInt(n, 10) || 0)
-  const pa = parse(a)
-  const pb = parse(b)
-  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (diff !== 0) return diff
-  }
-  return 0
-}
-
-async function checkPluginLatestVersion(): Promise<VersionCheckCache['payload']> {
-  if (VERSION_CHECK_CACHE && VERSION_CHECK_CACHE.expiresAt > Date.now()) {
-    return VERSION_CHECK_CACHE.payload
-  }
-
-  const registries = [
-    { name: 'npmmirror', url: `https://registry.npmmirror.com/${PLUGIN_PACKAGE_NAME}/latest` },
-    { name: 'npmjs', url: `https://registry.npmjs.org/${PLUGIN_PACKAGE_NAME}/latest` },
-  ]
-
-  let latestVersion = PLUGIN_VERSION
-  let matchedRegistry: string | undefined
-
-  for (const reg of registries) {
-    try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 3500)
-      try {
-        const res = await fetch(reg.url, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          signal: controller.signal,
-        })
-        if (res.ok) {
-          const data = (await res.json()) as { version?: string }
-          if (typeof data.version === 'string' && data.version.trim()) {
-            latestVersion = data.version.trim()
-            matchedRegistry = reg.name
-            break
-          }
-        }
-      } finally {
-        clearTimeout(timer)
-      }
-    } catch {
-      // Offline or not yet published on this registry; fall through silently.
-    }
-  }
-
-  const payload = {
-    currentVersion: PLUGIN_VERSION,
-    latestVersion,
-    hasUpdate: compareSemver(latestVersion, PLUGIN_VERSION) > 0,
-    ...(matchedRegistry ? { registry: matchedRegistry } : {}),
-  }
-  VERSION_CHECK_CACHE = {
-    expiresAt: Date.now() + 6 * 60 * 60 * 1000,
-    payload,
-  }
-  return payload
-}
-
 const VALID_EDGE_ROLES = new Set<CanvasEdgeRole>([
   'edit_source',
   'edit_extra',
@@ -409,31 +330,24 @@ async function executeCanvasVideoDownloadOnly(options: {
   ctx: Context
   config: LyRouterMediaConfig
   store: CanvasStore
+  workspaceDir: string
   nodeId: string
   taskId: string
   priorErrorCode?: CanvasNode['errorCode']
 }): Promise<void> {
-  const { ctx, config, store, nodeId, taskId, priorErrorCode } = options
+  const { ctx, config, store, workspaceDir, nodeId, taskId, priorErrorCode } = options
   const node = store.getNode(nodeId)
-  if (!node) return
+  if (!node || node.taskId !== taskId) return
 
   store.cancelNodeTask(nodeId)
   const controller = new AbortController()
   store.registerTaskController(nodeId, controller)
+  const finish = (patch: Partial<CanvasNode>) => store.patchNode(nodeId, patch, controller, taskId)
 
-  await store.patchNode(nodeId, {
-    status: 'running',
-    error: undefined,
-    errorCode: undefined,
-    pendingHostPlanId: undefined,
-    missingHostLocalPaths: undefined,
-    taskId,
-  })
-
+  let knownComplete = priorErrorCode === 'VIDEO_DOWNLOAD_FAILED'
   const startedAt = Date.now()
   try {
     const endpoint = await resolveLyRouterEndpoint(ctx)
-    const workspaceDir = store.getWorkspaceDir()
     const saveTarget = await resolveEffectiveMediaSaveTarget({
       sessionWorkspaceDir: workspaceDir,
       defaultOutputDir: config.outputDir,
@@ -444,18 +358,22 @@ async function executeCanvasVideoDownloadOnly(options: {
       taskId,
       workspaceDir,
       outputDir: saveTarget.effectiveDir,
-      onProgress: state => {
-        void store.patchNode(nodeId, {
+      onProgress: async state => {
+        if (controller.signal.aborted || isVideoTerminalFailure(state.status)) return
+        const progress = videoTaskProgress(state)
+        if (progress.taskStage === 'downloading') knownComplete = true
+        await store.patchNode(nodeId, {
           status: 'running',
-          progress: state.progress,
-        })
+          ...progress,
+        }, controller, taskId)
       },
       signal: controller.signal,
     })
 
-    await store.patchNode(nodeId, {
+    await finish({
       status: 'completed',
       taskId,
+      fileWorkspaceDir: workspaceDir,
       filePaths: [finished.filePath],
       selectedIndex: 0,
       byteSize: finished.byteSize,
@@ -464,41 +382,9 @@ async function executeCanvasVideoDownloadOnly(options: {
       errorCode: undefined,
     })
   } catch (err) {
-    const isTerminalTaskFailure =
-      controller.signal.aborted ||
-      err instanceof VideoTaskTerminalError ||
-      (err instanceof LyRouterApiError && (err.status === 404 || err.status === 410))
-
-    if (err instanceof VideoDownloadError) {
-      await store.patchNode(nodeId, {
-        status: 'failed',
-        taskId: err.taskId,
-        error: redactSensitiveUrls(err.message),
-        errorCode: 'VIDEO_DOWNLOAD_FAILED',
-      })
-    } else if (!isTerminalTaskFailure) {
-      // Transient query/network/5xx errors (e.g. HTTP 503) during retry-download keep recovery available:
-      // preserve `VIDEO_DOWNLOAD_FAILED` ONLY if remote completion was already known prior to this retry;
-      // otherwise use `VIDEO_POLL_FAILED` so we never prematurely claim the video has finished generating!
-      await store.patchNode(nodeId, {
-        status: 'failed',
-        taskId,
-        error: redactSensitiveUrls(err instanceof Error ? err.message : String(err)),
-        errorCode:
-          priorErrorCode === 'VIDEO_DOWNLOAD_FAILED'
-            ? 'VIDEO_DOWNLOAD_FAILED'
-            : 'VIDEO_POLL_FAILED',
-      })
-    } else {
-      await store.patchNode(nodeId, {
-        status: 'failed',
-        taskId,
-        error: redactSensitiveUrls(err instanceof Error ? err.message : String(err)),
-        errorCode: 'GENERIC',
-      })
-    }
+    await finish(videoFailurePatch(taskId, err, knownComplete, controller.signal.aborted))
   } finally {
-    store.clearTaskController(nodeId)
+    store.clearTaskController(nodeId, controller)
   }
 }
 
@@ -538,9 +424,10 @@ async function digestCanvasInputRef(
   }
   const absPath = isAbsolute(trimmed) ? trimmed : resolve(workspaceDir, trimmed)
   try {
-    const bytes = await readFile(absPath)
-    const sha = createHash('sha256').update(bytes).digest('hex')
-    return { ok: true, sig: `file:${absPath}:${bytes.byteLength}:${sha}` }
+    const hash = createHash('sha256')
+    let size = 0
+    for await (const chunk of createReadStream(absPath)) { hash.update(chunk); size += chunk.length }
+    return { ok: true, sig: `file:${absPath}:${size}:${hash.digest('hex')}` }
   } catch {
     return { ok: false, sig: `missing:${absPath}` }
   }
@@ -550,12 +437,12 @@ async function resolveCanvasNodeTaskInputs(
   store: CanvasStore,
   config: LyRouterMediaConfig,
   nodeId: string,
+  workspaceDir: string,
   extraReferenceAudioUrl?: string,
 ): Promise<ResolvedCanvasTaskInputs | undefined> {
   const node = store.getNode(nodeId)
   if (!node) return undefined
 
-  const workspaceDir = store.getWorkspaceDir()
   const incomingEdges = store.getIncomingEdges(nodeId)
   const params = node.params ?? {}
 
@@ -571,6 +458,16 @@ async function resolveCanvasNodeTaskInputs(
           role: edge.role ?? 'edit_source',
           filePath: srcFile,
         })
+      }
+    }
+    if (Array.isArray(params._agentUnlinkedImageRefs)) {
+      for (const entry of params._agentUnlinkedImageRefs) {
+        const ref = asRecord(entry)
+        const filePath = asString(ref?.path)
+        const role = asEdgeRole(ref?.role)
+        if (!filePath || !role || !['edit_source', 'edit_extra', 'mask'].includes(role)) continue
+        const index = Math.max(0, Math.min(connectedInputs.length, asNumber(ref?.index) ?? connectedInputs.length))
+        connectedInputs.splice(index, 0, { sourceId: 'param:unlinked:' + index, sourceIndex: 0, filePath, role })
       }
     }
     const fallbackImagePath = asString(params._imagePath)
@@ -601,7 +498,7 @@ async function resolveCanvasNodeTaskInputs(
         }
       }),
     )
-    const hasMissingLocalFile = slotSignatures.some(s => !s.ok)
+    const hasMissingLocalFile = slotSignatures.some(s => !s.ok) || incomingEdges.some(edge => !store.resolveNodeOutputFile(edge.source, edge.sourceIndex))
     const taskInputSignature = createHash('sha256')
       .update(
         JSON.stringify({
@@ -609,7 +506,7 @@ async function resolveCanvasNodeTaskInputs(
           nodeId,
           kind: 'image',
           model,
-          prompt: node.prompt,
+          prompt: node.prompt, params,
           slots: slotSignatures,
         }),
       )
@@ -762,6 +659,36 @@ async function resolveCanvasNodeTaskInputs(
     }
   }
 
+  if (Array.isArray(params._agentUnlinkedVideoRefs)) {
+    for (const entry of params._agentUnlinkedVideoRefs) {
+      const ref = asRecord(entry)
+      const path = asString(ref?.path)
+      const role = asEdgeRole(ref?.role)
+      const target = role === 'first_frame' ? firstFramePaths : role === 'last_frame' ? lastFramePaths : role === 'reference_image' ? referenceImagePaths : role === 'input_reference' ? inputReferencePaths : undefined
+      if (!path || !role || !target) continue
+      const index = Math.max(0, Math.min(target.length, asNumber(ref?.index) ?? target.length))
+      target.splice(index, 0, path)
+      orderedSlots.push({ bucket: role, sourceId: 'param:unlinked:' + index, sourceIndex: index, role, filePath: path })
+    }
+  }
+
+  // Structured wires/paths take precedence. Raw supported reference fields are used only when the role is otherwise empty.
+  const addExtraRefs = (key: string, target: string[]) => {
+    if (target.length) return
+    const raw = params[key]
+    if (raw === undefined || raw === '') return
+    const list = Array.isArray(raw) ? raw : [raw]
+    for (const value of list) {
+      if (typeof value !== 'string' || !value.trim()) throw new ReferenceContractError(`参考素材字段 ${key} 格式无效。`)
+      target.push(value.trim())
+      orderedSlots.push({ bucket: key, sourceId: 'param:' + key, sourceIndex: target.length - 1, role: key, filePath: value.trim() })
+    }
+  }
+  addExtraRefs('first_frame', firstFramePaths)
+  addExtraRefs('last_frame', lastFramePaths)
+  addExtraRefs('reference_image', referenceImagePaths)
+  addExtraRefs('input_reference', inputReferencePaths)
+
   const slotSignatures = await Promise.all(
     orderedSlots.map(async (item, idx) => {
       const digest = await digestCanvasInputRef(workspaceDir, item.filePath)
@@ -776,7 +703,7 @@ async function resolveCanvasNodeTaskInputs(
       }
     }),
   )
-  const hasMissingLocalFile = slotSignatures.some(s => !s.ok)
+  const hasMissingLocalFile = slotSignatures.some(s => !s.ok) || incomingEdges.some(edge => !store.resolveNodeOutputFile(edge.source, edge.sourceIndex))
   const taskInputSignature = createHash('sha256')
     .update(
       JSON.stringify({
@@ -784,7 +711,7 @@ async function resolveCanvasNodeTaskInputs(
         nodeId,
         kind: 'video',
         model: targetVideoModel,
-        prompt: node.prompt,
+        prompt: node.prompt, params,
         slots: slotSignatures,
       }),
     )
@@ -812,10 +739,8 @@ async function executeCanvasNodeGraphTask(options: {
   ctx: Context
   config: LyRouterMediaConfig
   store: CanvasStore
+  workspaceDir: string
   nodeId: string
-  consentManager: HostConsentManager
-  overrideTargetProvider?: 'free-temp'
-  approvedGrant?: ApprovedUploadGrant
   forceUploadAllLocals?: boolean
   extraReferenceAudioUrl?: string
 }): Promise<void> {
@@ -823,10 +748,8 @@ async function executeCanvasNodeGraphTask(options: {
     ctx,
     config,
     store,
+    workspaceDir,
     nodeId,
-    consentManager,
-    overrideTargetProvider,
-    approvedGrant,
     forceUploadAllLocals,
     extraReferenceAudioUrl,
   } = options
@@ -836,6 +759,7 @@ async function executeCanvasNodeGraphTask(options: {
   store.cancelNodeTask(nodeId)
   const controller = new AbortController()
   store.registerTaskController(nodeId, controller)
+  const finish = (patch: Partial<CanvasNode>) => store.patchNode(nodeId, patch, controller, submittedVideoTaskId)
 
   const initialParams = initialNode.params ?? {}
   const requestedCount = initialNode.kind === 'image' ? (asNumber(initialParams.n) ?? 1) : 1
@@ -843,6 +767,8 @@ async function executeCanvasNodeGraphTask(options: {
   if (initialNode.status !== 'running') {
     await store.patchNode(nodeId, {
       status: 'running',
+      taskStage: initialNode.kind === 'video' ? 'submitting' : undefined,
+      taskId: undefined,
       error: undefined,
       errorCode: undefined,
       missingHostLocalPaths: undefined,
@@ -855,51 +781,47 @@ async function executeCanvasNodeGraphTask(options: {
 
   const startedAt = Date.now()
   let submittedVideoTaskId: string | undefined
+  let videoCompleted = false
 
   try {
-    const endpoint = await resolveLyRouterEndpoint(ctx)
-    const workspaceDir = store.getWorkspaceDir()
-    const saveTarget = await resolveEffectiveMediaSaveTarget({
-      sessionWorkspaceDir: workspaceDir,
-      defaultOutputDir: config.outputDir,
-      mediaKind: initialNode.kind,
-    })
-
-    // Resolve fresh node & graph inputs right before executing (prevents stale pre-await edge snapshots
-    // and enforces Layer 2 approved-grant verification BEFORE zero-input fallback or any upload/model call).
-    const taskSnapshot = await resolveCanvasNodeTaskInputs(
-      store,
-      config,
-      nodeId,
-      extraReferenceAudioUrl,
-    )
+    // Capture input roles and paths before any asynchronous credential discovery.
+    const snapshotPromise = resolveCanvasNodeTaskInputs(store, config, nodeId, workspaceDir, extraReferenceAudioUrl)
+    const configPromise = loadEffectiveImageHostState(config.imageHost)
+    const [taskSnapshot, initialHost] = await Promise.all([snapshotPromise, configPromise])
     if (!taskSnapshot) return
 
-    if (approvedGrant) {
-      const inputMismatch =
-        taskSnapshot.hasMissingLocalFile ||
-        taskSnapshot.inputCount === 0 ||
-        (approvedGrant.taskKind && taskSnapshot.kind !== approvedGrant.taskKind) ||
-        (typeof approvedGrant.expectedInputCount === 'number' &&
-          taskSnapshot.inputCount !== approvedGrant.expectedInputCount) ||
-        (approvedGrant.taskInputSignature &&
-          taskSnapshot.taskInputSignature !== approvedGrant.taskInputSignature)
-      if (inputMismatch) {
-        throw new ReferenceContractError(
-          '参考素材已变化，本次上传授权已失效，已中止提交（未上传文件、未调用模型）。请检查连线并重新确认。',
-        )
+    if (taskSnapshot.hasMissingLocalFile) throw new ReferenceContractError('参考素材缺失，请检查连线。')
+    const initialConfigVersion = initialHost.configVersion
+    const endpoint = await resolveLyRouterEndpoint(ctx)
+    const saveTarget = await resolveEffectiveMediaSaveTarget({ sessionWorkspaceDir: workspaceDir, defaultOutputDir: config.outputDir, mediaKind: initialNode.kind })
+    const verifyTask = async () => {
+      controller.signal.throwIfAborted()
+      const current = await resolveCanvasNodeTaskInputs(store, config, nodeId, workspaceDir, extraReferenceAudioUrl)
+      if (!current || current.hasMissingLocalFile ||
+          current.taskInputSignature !== taskSnapshot.taskInputSignature ||
+          (await loadEffectiveImageHostState(config.imageHost)).configVersion !== initialConfigVersion) {
+        throw new ReferenceContractError('参考素材或托管配置已变化，请重新发起生成。')
       }
+      controller.signal.throwIfAborted()
+    }
+    const uploadProgress = (done: number, total: number) => {
+      if (!controller.signal.aborted) void store.patchNode(nodeId, { uploadProgress: `正在上传参考素材 ${done}/${total}` }, controller)
     }
 
+    await verifyTask()
     const node = taskSnapshot.node
     const params = node.params ?? {}
-    const client = new LyRouterClient(endpoint, config, { clientSource: 'canvas' })
+    const client = new LyRouterClient(endpoint, config, { clientSource: 'canvas', beforeSubmit: async () => {
+      await verifyTask()
+      store.assertWritable()
+    } })
 
     if (node.kind === 'image') {
       const connectedInputs = taskSnapshot.imageConnectedInputs ?? []
 
-      // Case A: Pure Standalone Text-to-Image (0 connected reference images, never entered when resuming an approvedGrant)
+      // Case A: Standalone text-to-image with zero connected references
       if (connectedInputs.length === 0) {
+        await verifyTask()
         const result = await client.generateImage(
           {
             prompt: node.prompt,
@@ -917,9 +839,10 @@ async function executeCanvasNodeGraphTask(options: {
         )
         const primaryPath = result.filePaths[0]
         const primaryStat = primaryPath ? await stat(primaryPath).catch(() => undefined) : undefined
-        await store.patchNode(nodeId, {
+        await finish({
           status: 'completed',
           model: result.model,
+          fileWorkspaceDir: workspaceDir,
           filePaths: result.filePaths,
           selectedIndex: 0,
           byteSize: primaryStat?.size,
@@ -960,6 +883,7 @@ async function executeCanvasNodeGraphTask(options: {
       let preparedGroup = await prepareImageEditGroup({
         ctx,
         baseConfig: config.imageHost,
+          lyrouterApiKey: endpoint.apiKey,
         workspaceDir,
         model: targetModel,
         modelMeta,
@@ -968,19 +892,19 @@ async function executeCanvasNodeGraphTask(options: {
         size: asString(params.size),
         extraParams: params,
         forceUploadAllLocals: Boolean(forceUploadAllLocals),
-        overrideTargetProvider,
         purpose: forceUploadAllLocals ? 'retry-after-direct-rejection' : 'image-edit',
         nodeId,
         taskKind: 'image',
         taskInputSignature: taskSnapshot.taskInputSignature,
         expectedInputCount: taskSnapshot.inputCount,
-        consentManager,
-        approvedGrant,
+        beforeUpload: verifyTask, onUploadProgress: uploadProgress,
         signal: controller.signal,
       })
 
-      const runEditGroup = (grp: typeof preparedGroup) =>
-        client.editImage(
+      const runEditGroup = async (grp: typeof preparedGroup) => {
+        await verifyTask()
+        await store.patchNode(nodeId, { uploadProgress: undefined })
+        return client.editImage(
           {
             prompt: node.prompt,
             image: grp.sources[0]!.value,
@@ -998,12 +922,13 @@ async function executeCanvasNodeGraphTask(options: {
           controller.signal,
         )
 
+      }
       let result
       try {
         result = await runEditGroup(preparedGroup)
       } catch (err) {
         const unhosted = preparedGroup.sources.filter(
-          r => !r.isPublicUrl && Boolean(r.localAbsPath),
+          r => !r.isPublicUrl,
         )
         const localSizes = preparedGroup.sources.map(s => s.byteSize ?? 0)
         if (
@@ -1017,6 +942,7 @@ async function executeCanvasNodeGraphTask(options: {
             preparedGroup = await prepareImageEditGroup({
               ctx,
               baseConfig: config.imageHost,
+          lyrouterApiKey: endpoint.apiKey,
               workspaceDir,
               model: targetModel,
               modelMeta,
@@ -1030,7 +956,7 @@ async function executeCanvasNodeGraphTask(options: {
               taskKind: 'image',
               taskInputSignature: taskSnapshot.taskInputSignature,
               expectedInputCount: taskSnapshot.inputCount,
-              consentManager,
+              beforeUpload: verifyTask, onUploadProgress: uploadProgress,
               signal: controller.signal,
             })
             result = await runEditGroup(preparedGroup)
@@ -1041,7 +967,7 @@ async function executeCanvasNodeGraphTask(options: {
             })
             throw new ImageHostRequiredError({
               model: targetModel,
-              localPaths: unhosted.map(r => r.localAbsPath!),
+              localPaths: unhosted.flatMap(r => r.localAbsPath ? [r.localAbsPath] : []),
               upstreamMessage: enriched.message,
             })
           }
@@ -1055,9 +981,10 @@ async function executeCanvasNodeGraphTask(options: {
 
       const primaryPath = result.filePaths[0]
       const primaryStat = primaryPath ? await stat(primaryPath).catch(() => undefined) : undefined
-      await store.patchNode(nodeId, {
+      await finish({
         status: 'completed',
         model: result.model,
+        fileWorkspaceDir: workspaceDir,
         filePaths: result.filePaths,
         selectedIndex: 0,
         byteSize: primaryStat?.size,
@@ -1085,6 +1012,7 @@ async function executeCanvasNodeGraphTask(options: {
     let preparedVideo = await prepareVideoReferences({
       ctx,
       baseConfig: config.imageHost,
+          lyrouterApiKey: endpoint.apiKey,
       workspaceDir,
       model: targetVideoModel,
       firstFrameInputs: firstFramePaths,
@@ -1093,19 +1021,19 @@ async function executeCanvasNodeGraphTask(options: {
       inputReferenceInputs: inputReferencePaths,
       referenceAudioInput: referenceAudioPath,
       forceUploadAllLocals: Boolean(forceUploadAllLocals),
-      overrideTargetProvider,
       purpose: forceUploadAllLocals ? 'retry-after-direct-rejection' : 'video-generate',
       nodeId,
       taskKind: 'video',
       taskInputSignature: taskSnapshot.taskInputSignature,
       expectedInputCount: taskSnapshot.inputCount,
       extraReferenceAudioUrl,
-      consentManager,
-      approvedGrant,
+      beforeUpload: verifyTask, onUploadProgress: uploadProgress,
       signal: controller.signal,
     })
 
-    const submitPreparedVideo = (prepVid: typeof preparedVideo) => {
+    const submitPreparedVideo = async (prepVid: typeof preparedVideo) => {
+      await verifyTask()
+      await store.patchNode(nodeId, { uploadProgress: undefined })
       const refImgs = prepVid.referenceImages.map(r => r.value)
       const inputRefs = prepVid.inputReferences.map(r => r.value)
       return client.submitVideoTask(
@@ -1149,7 +1077,7 @@ async function executeCanvasNodeGraphTask(options: {
         ...preparedVideo.inputReferences,
         preparedVideo.referenceAudio,
       ].filter((x): x is NonNullable<typeof x> => Boolean(x))
-      const unhosted = allItems.filter(r => !r.isPublicUrl && Boolean(r.localAbsPath))
+      const unhosted = [preparedVideo.firstFrame, preparedVideo.lastFrame, ...preparedVideo.referenceImages].filter((r): r is NonNullable<typeof r> => Boolean(r && !r.isPublicUrl))
       const localSizes = allItems.map(r => r.byteSize ?? 0)
 
       if (
@@ -1163,6 +1091,7 @@ async function executeCanvasNodeGraphTask(options: {
           preparedVideo = await prepareVideoReferences({
             ctx,
             baseConfig: config.imageHost,
+          lyrouterApiKey: endpoint.apiKey,
             workspaceDir,
             model: targetVideoModel,
             firstFrameInputs: firstFramePaths,
@@ -1177,7 +1106,7 @@ async function executeCanvasNodeGraphTask(options: {
             taskInputSignature: taskSnapshot.taskInputSignature,
             expectedInputCount: taskSnapshot.inputCount,
             extraReferenceAudioUrl,
-            consentManager,
+            beforeUpload: verifyTask, onUploadProgress: uploadProgress,
             signal: controller.signal,
           })
           submitted = await submitPreparedVideo(preparedVideo)
@@ -1188,7 +1117,7 @@ async function executeCanvasNodeGraphTask(options: {
           })
           throw new ImageHostRequiredError({
             model: targetVideoModel,
-            localPaths: unhosted.map(r => r.localAbsPath!),
+            localPaths: unhosted.flatMap(r => r.localAbsPath ? [r.localAbsPath] : []),
             upstreamMessage: enriched.message,
           })
         }
@@ -1201,24 +1130,28 @@ async function executeCanvasNodeGraphTask(options: {
     }
 
     submittedVideoTaskId = submitted.id
-    await store.patchNode(nodeId, { taskId: submitted.id, status: 'running' })
+    await store.patchNode(nodeId, { taskId: submitted.id, status: 'running', ...videoTaskProgress(submitted) }, controller)
 
     const finished = await client.waitForVideoAndDownload({
       taskId: submitted.id,
       initialState: submitted,
       workspaceDir,
       outputDir: saveTarget.effectiveDir,
-      onProgress: state => {
-        void store.patchNode(nodeId, {
+      onProgress: async state => {
+        if (controller.signal.aborted || isVideoTerminalFailure(state.status)) return
+        const progress = videoTaskProgress(state)
+        if (progress.taskStage === 'downloading') videoCompleted = true
+        await store.patchNode(nodeId, {
           status: 'running',
-          progress: state.progress,
-        })
+          ...progress,
+        }, controller, submitted.id)
       },
       signal: controller.signal,
     })
 
-    await store.patchNode(nodeId, {
+    await finish({
       status: 'completed',
+      fileWorkspaceDir: workspaceDir,
       filePaths: [finished.filePath],
       selectedIndex: 0,
       byteSize: finished.byteSize,
@@ -1229,42 +1162,10 @@ async function executeCanvasNodeGraphTask(options: {
       missingHostLocalPaths: undefined,
     })
   } catch (err) {
-    const isTransientPostSubmitVideoError =
-      Boolean(submittedVideoTaskId) &&
-      !controller.signal.aborted &&
-      !(err instanceof VideoTaskTerminalError) &&
-      !(err instanceof LyRouterApiError && (err.status === 404 || err.status === 410))
-
-    if (err instanceof VideoDownloadError) {
-      await store.patchNode(nodeId, {
-        status: 'failed',
-        taskId: err.taskId,
-        error: redactSensitiveUrls(err.message),
-        errorCode: 'VIDEO_DOWNLOAD_FAILED',
-        pendingHostPlanId: undefined,
-        missingHostLocalPaths: undefined,
-      })
-    } else if (isTransientPostSubmitVideoError) {
-      // Remote completion has NOT been confirmed yet (query/poll failed transiently, e.g. HTTP 503):
-      // mark as `VIDEO_POLL_FAILED` (recoverable via same taskId without claiming video is already completed).
-      await store.patchNode(nodeId, {
-        status: 'failed',
-        taskId: submittedVideoTaskId,
-        error: redactSensitiveUrls(err instanceof Error ? err.message : String(err)),
-        errorCode: 'VIDEO_POLL_FAILED',
-        pendingHostPlanId: undefined,
-        missingHostLocalPaths: undefined,
-      })
-    } else if (err instanceof ImageHostConsentRequiredError) {
-      await store.patchNode(nodeId, {
-        status: 'failed',
-        error: redactSensitiveUrls(err.message),
-        errorCode: 'IMAGE_HOST_CONSENT_REQUIRED',
-        pendingHostPlanId: err.plan.planId,
-        missingHostLocalPaths: undefined,
-      })
+    if (submittedVideoTaskId) {
+      await finish(videoFailurePatch(submittedVideoTaskId, err, videoCompleted, controller.signal.aborted))
     } else if (err instanceof ImageHostRequiredError) {
-      await store.patchNode(nodeId, {
+      await finish({
         status: 'failed',
         error: redactSensitiveUrls(err.message),
         errorCode: 'IMAGE_HOST_REQUIRED',
@@ -1272,7 +1173,7 @@ async function executeCanvasNodeGraphTask(options: {
         missingHostLocalPaths: err.localPaths.map(p => basename(p)),
       })
     } else {
-      await store.patchNode(nodeId, {
+      await finish({
         status: 'failed',
         error: redactSensitiveUrls(err instanceof Error ? err.message : String(err)),
         errorCode: 'GENERIC',
@@ -1281,7 +1182,7 @@ async function executeCanvasNodeGraphTask(options: {
       })
     }
   } finally {
-    store.clearTaskController(nodeId)
+    store.clearTaskController(nodeId, controller)
   }
 }
 
@@ -1289,20 +1190,11 @@ export function createStudioRequestHandler(
   ctx: Context,
   config: LyRouterMediaConfig,
   store: CanvasStore,
-  consentManager: HostConsentManager = defaultHostConsentManager,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  // Layer 1: Subscribe this handler's consentManager to ALL shared CanvasStore input mutations
-  // (covers HTTP routes AND Agent canvas-action tools via the same instance-scoped manager).
-  store.onInputChange(event => {
-    if (event.kind === 'all') {
-      consentManager.invalidateAll()
-    } else {
-      for (const affectedNodeId of event.nodeIds) {
-        consentManager.invalidateForNode(affectedNodeId)
-      }
-    }
-  })
-
+  // The shared board's current directory changes whenever another agent runs.
+  // Bind each request (and its async continuation) to its own conversation.
+  const initialWorkspace = store.getWorkspaceDir()
+  const submissions = new Set<string>()
   return async (req: IncomingMessage, res: ServerResponse) => {
     const method = (req.method ?? 'GET').toUpperCase()
     const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -1338,6 +1230,8 @@ export function createStudioRequestHandler(
           }
         }
         sendEvent({ type: 'board:sync', board: store.getSnapshot() })
+        const warning = store.getPersistenceWarning()
+        if (warning) sendEvent({ type: 'board:warning', message: warning })
         const unsub = store.subscribe(sendEvent)
         const heartbeat = setInterval(() => {
           if (!res.writableEnded) res.write(': ping\n\n')
@@ -1352,15 +1246,22 @@ export function createStudioRequestHandler(
         return
       }
 
+      const needsWorkspace = subPath === '/status' || subPath === '/storage' || subPath === '/storage/reveal'
+        || subPath === '/prompt/enhance' || subPath.startsWith('/upload') || subPath.startsWith('/tasks/')
+        || (subPath.startsWith('/nodes/') && (method === 'POST' || method === 'DELETE'))
+      const workspaceDir = needsWorkspace
+        ? await resolveStudioWorkspace(ctx, req.headers?.['x-lyrouter-session'], initialWorkspace)
+        : initialWorkspace
+
       // 4. Status, credential save, storage settings, external open & plugin version check
       if (method === 'GET' && subPath === '/status') {
         const [credential, imageHost, storage] = await Promise.all([
           describeLyRouterCredentialStatus(ctx),
           describeImageHostStatus(ctx, config.imageHost),
-          describeStorageStatus(store.getWorkspaceDir(), config.outputDir),
+          describeStorageStatus(workspaceDir, config.outputDir),
         ])
         sendJson(res, 200, {
-          pluginVersion: PLUGIN_VERSION,
+          pluginVersion: LYROUTER_PLUGIN_VERSION,
           credential,
           imageHost,
           storage,
@@ -1370,7 +1271,7 @@ export function createStudioRequestHandler(
             defaultVideoModel: config.defaultVideoModel,
             outputDir: config.outputDir,
           },
-          workspaceDir: store.getWorkspaceDir(),
+          workspaceDir,
         })
         return
       }
@@ -1383,13 +1284,14 @@ export function createStudioRequestHandler(
           return
         }
         await saveLyRouterApiKey(ctx, apiKey)
+        invalidateModelCatalog()
         const credential = await describeLyRouterCredentialStatus(ctx)
         sendJson(res, 200, { ok: true, credential })
         return
       }
 
       if (method === 'GET' && subPath === '/storage') {
-        const storage = await describeStorageStatus(store.getWorkspaceDir(), config.outputDir)
+        const storage = await describeStorageStatus(workspaceDir, config.outputDir)
         sendJson(res, 200, storage)
         return
       }
@@ -1411,7 +1313,7 @@ export function createStudioRequestHandler(
           },
           config.outputDir,
         )
-        const storage = await describeStorageStatus(store.getWorkspaceDir(), config.outputDir)
+        const storage = await describeStorageStatus(workspaceDir, config.outputDir)
         sendJson(res, 200, { ok: true, storage })
         return
       }
@@ -1424,7 +1326,7 @@ export function createStudioRequestHandler(
 
       if (method === 'POST' && subPath === '/storage/reveal') {
         const body = await readJsonBody(req)
-        const storage = await describeStorageStatus(store.getWorkspaceDir(), config.outputDir)
+        const storage = await describeStorageStatus(workspaceDir, config.outputDir)
         const targetDir = asString(body.dir) || storage.effectiveDir
         await revealDirectoryInOs(targetDir)
         sendJson(res, 200, { ok: true, dir: targetDir })
@@ -1463,13 +1365,14 @@ export function createStudioRequestHandler(
       }
 
       if (method === 'GET' && subPath === '/version-check') {
-        const result = await checkPluginLatestVersion()
+        const result = await checkPluginLatestVersion(parsedUrl.searchParams.get('force') === 'true')
         sendJson(res, 200, result)
         return
       }
 
       // 5. Multimodal & Chat models endpoints
       if (method === 'GET' && subPath === '/models') {
+        if (parsedUrl.searchParams.get('force') === 'true') invalidateModelCatalog()
         const categoryParam = parsedUrl.searchParams.get('category')
         const category =
           categoryParam === 'image' || categoryParam === 'edit' || categoryParam === 'video'
@@ -1505,7 +1408,6 @@ export function createStudioRequestHandler(
         const mode: 'image' | 'edit' | 'video' =
           rawMode === 'video' || rawMode === 'edit' ? rawMode : 'image'
 
-        const workspaceDir = store.getWorkspaceDir()
         const rawDescriptors = Array.isArray(body.referenceDescriptors)
           ? (body.referenceDescriptors as Array<Record<string, unknown>>)
           : []
@@ -1577,6 +1479,12 @@ export function createStudioRequestHandler(
           draftPrompt,
           mode: referenceItems.length > 0 && mode === 'image' ? 'edit' : mode,
           referenceItems,
+          preset: resolvePromptEnhancePreset(body.preset),
+          targetModel: asString(body.targetModel),
+          aspectRatio: asString(body.aspectRatio),
+          size: asString(body.size),
+          transparentBackground: asBoolean(body.transparentBackground),
+          generateAudio: asBoolean(body.generateAudio),
           preferredModel: asString(body.chatModel) || credStatus.preferredChatModel,
         })
 
@@ -1624,7 +1532,6 @@ export function createStudioRequestHandler(
           sendJson(res, 400, { error: 'Missing source or target node ID' })
           return
         }
-        consentManager.invalidateForNode(target)
         const role = asEdgeRole(body.role)
         const edge = await store.connectEdge({
           source,
@@ -1652,13 +1559,11 @@ export function createStudioRequestHandler(
             sendJson(res, 404, { error: 'Edge not found' })
             return
           }
-          consentManager.invalidateForNode(updated.target)
           sendJson(res, 200, { ok: true, edge: updated })
           return
         }
         if (method === 'DELETE') {
           const existingEdge = store.getSnapshot().edges.find(e => e.id === edgeId)
-          if (existingEdge) consentManager.invalidateForNode(existingEdge.target)
           const deleted = await store.deleteEdge(edgeId)
           sendJson(res, 200, { ok: true, deleted })
           return
@@ -1723,125 +1628,17 @@ export function createStudioRequestHandler(
         return
       }
 
-      // 10. Node Host Consent Plan, Cancel, Run, Patch, Delete
-      const hostPlanMatch = /^\/nodes\/([^/]+)\/host-plan$/.exec(subPath)
-      if (method === 'GET' && hostPlanMatch) {
-        const nodeId = decodeURIComponent(hostPlanMatch[1]!)
-        const plan = consentManager.getPendingPlanSummary(nodeId)
-        if (!plan) {
-          sendJson(res, 404, { error: '当前没有待确认的上传计划（可能已过期或已处理）' })
-          return
-        }
-        sendJson(res, 200, { ok: true, plan })
-        return
-      }
-
-      const hostDecisionMatch = /^\/nodes\/([^/]+)\/host-decision$/.exec(subPath)
-      if (method === 'POST' && hostDecisionMatch) {
-        const nodeId = decodeURIComponent(hostDecisionMatch[1]!)
-        const existing = store.getNode(nodeId)
-        if (!existing) {
-          sendJson(res, 404, { error: 'Node not found' })
-          return
-        }
-        const body = await readJsonBody(req)
-        const decision = asString(body.decision)
-        const planId = asString(body.planId)
-
-        if ((decision !== 'approve' && decision !== 'cancel') || !planId) {
-          sendJson(res, 400, { error: '缺少有效的 decision ("approve" | "cancel") 或 planId。' })
-          return
-        }
-
-        if (decision === 'cancel') {
-          const cancelOutcome = consentManager.cancelPendingPlan(nodeId, planId)
-          if (cancelOutcome === 'mismatch') {
-            sendJson(res, 409, {
-              error: '该取消请求对应的是旧的上传计划，未撤销当前新的待确认计划。',
-            })
-            return
-          }
-          if (cancelOutcome === 'missing') {
-            sendJson(res, 409, {
-              error: '待取消的上传计划不存在、已过期或已处理，未更改当前节点状态。',
-            })
-            return
-          }
-          const updated = await store.patchNode(nodeId, {
-            status: 'failed',
-            errorCode: 'GENERIC',
-            pendingHostPlanId: undefined,
-            error: '已取消本次第三方临时托管上传，未向第三方发送任何文件。',
-          })
-          sendJson(res, 200, { ok: true, cancelled: true, node: updated })
-          return
-        }
-
-        const currentState = await loadEffectiveImageHostState(config.imageHost)
-        let grant: ApprovedUploadGrant
-        try {
-          grant = await consentManager.consumeApprovedPlan({
-            nodeId,
-            planId,
-            workspaceDir: store.getWorkspaceDir(),
-            currentConfigVersion: currentState.configVersion,
-            verifyCurrentTaskInput: async planMeta => {
-              const currentSnapshot = await resolveCanvasNodeTaskInputs(
-                store,
-                config,
-                nodeId,
-                planMeta.extraReferenceAudioUrl,
-              )
-              const inputMismatch =
-                !currentSnapshot ||
-                currentSnapshot.hasMissingLocalFile ||
-                currentSnapshot.inputCount === 0 ||
-                (planMeta.taskKind && currentSnapshot.kind !== planMeta.taskKind) ||
-                (typeof planMeta.expectedInputCount === 'number' &&
-                  currentSnapshot.inputCount !== planMeta.expectedInputCount) ||
-                (planMeta.taskInputSignature &&
-                  currentSnapshot.taskInputSignature !== planMeta.taskInputSignature)
-              if (inputMismatch) {
-                throw new Error('参考素材已变化，请检查连线并重新确认。')
-              }
-            },
-          })
-        } catch (err) {
-          sendJson(res, 409, {
-            error: err instanceof Error ? err.message : String(err),
-          })
-          return
-        }
-
-        const updated = await store.patchNode(nodeId, {
-          status: 'running',
-          error: undefined,
-          errorCode: undefined,
-          missingHostLocalPaths: undefined,
-          pendingHostPlanId: undefined,
-          progress: undefined,
-          createdAt: Date.now(),
-        })
-        sendJson(res, 202, { ok: true, node: updated })
-
-        // Strictly restore the exact planned scope & target from the consumed grant (NEVER expand to unapproved slots!)
-        void executeCanvasNodeGraphTask({
-          ctx,
-          config,
-          store,
-          nodeId,
-          consentManager,
-          overrideTargetProvider: grant.overrideTargetProvider,
-          approvedGrant: grant,
-          forceUploadAllLocals: grant.forceUploadAllLocals,
-          extraReferenceAudioUrl: grant.extraReferenceAudioUrl,
-        })
+      // 10. Node lifecycle and retired approval routes
+      // Old approval endpoints are retired and cannot start or modify tasks.
+      if (/^\/nodes\/[^/]+\/host-(plan|decision)$/.test(subPath)) {
+        sendJson(res, 410, { error: '旧版素材授权已失效，请重新发起生成。' })
         return
       }
 
       const retryDownloadMatch = /^\/nodes\/([^/]+)\/retry-download$/.exec(subPath)
       if (method === 'POST' && retryDownloadMatch) {
         const nodeId = decodeURIComponent(retryDownloadMatch[1]!)
+        await store.ensureLoaded()
         const existing = store.getNode(nodeId)
         if (!existing) {
           sendJson(res, 404, { error: 'Node not found' })
@@ -1851,36 +1648,60 @@ export function createStudioRequestHandler(
           sendJson(res, 400, { error: '该节点没有可重新下载的远端视频任务 ID。' })
           return
         }
-        const priorErrorCode = existing.errorCode
-        const updated = await store.patchNode(nodeId, {
-          status: 'running',
-          error: undefined,
-          errorCode: undefined,
-        })
-        sendJson(res, 202, { ok: true, node: updated })
-        void executeCanvasVideoDownloadOnly({
-          ctx,
-          config,
-          store,
-          nodeId,
-          taskId: existing.taskId,
-          priorErrorCode,
-        })
+        if (submissions.has(nodeId) || store.hasActiveTask(nodeId)) {
+          sendJson(res, 409, { error: '该卡片已有正在执行的任务。' })
+          return
+        }
+        submissions.add(nodeId)
+        try {
+          const priorErrorCode = existing.errorCode
+          const updated = await store.patchNode(nodeId, {
+            status: 'running',
+            taskStage: priorErrorCode === 'VIDEO_DOWNLOAD_FAILED' ? 'downloading' : 'queued',
+            progress: undefined,
+            error: undefined,
+            errorCode: undefined,
+            pendingHostPlanId: undefined,
+            missingHostLocalPaths: undefined,
+            createdAt: Date.now(),
+          }, undefined, existing.taskId)
+          if (!updated) {
+            sendJson(res, 409, { error: '任务已变更，请重新选择要恢复的视频。' })
+            return
+          }
+          sendJson(res, 202, { ok: true, node: updated })
+          void executeCanvasVideoDownloadOnly({
+            workspaceDir,
+            ctx,
+            config,
+            store,
+            nodeId,
+            taskId: existing.taskId,
+            priorErrorCode,
+          })
+        } finally {
+          submissions.delete(nodeId)
+        }
         return
       }
 
       const cancelMatch = /^\/nodes\/([^/]+)\/cancel$/.exec(subPath)
       if (method === 'POST' && cancelMatch) {
         const nodeId = decodeURIComponent(cancelMatch[1]!)
-        consentManager.invalidateForNode(nodeId)
+        const existing = store.getNode(nodeId)
         const cancelled = store.cancelNodeTask(nodeId)
         if (cancelled) {
-          await store.patchNode(nodeId, {
-            status: 'failed',
-            errorCode: 'GENERIC',
-            pendingHostPlanId: undefined,
-            error: '用户已取消任务',
-          })
+          if (existing?.kind === 'video' && existing.taskId) {
+            const patch = videoFailurePatch(existing.taskId, undefined, existing.taskStage === 'downloading', true)
+            await store.patchNode(nodeId, patch, undefined, existing.taskId)
+          } else {
+            await store.patchNode(nodeId, {
+              status: 'failed',
+              errorCode: 'GENERIC',
+              pendingHostPlanId: undefined,
+              error: '用户已取消任务',
+            })
+          }
         }
         sendJson(res, 200, { ok: true, cancelled })
         return
@@ -1889,13 +1710,25 @@ export function createStudioRequestHandler(
       const runMatch = /^\/nodes\/([^/]+)\/run$/.exec(subPath)
       if (method === 'POST' && runMatch) {
         const nodeId = decodeURIComponent(runMatch[1]!)
+        const body = await readJsonBody(req)
+        await store.ensureLoaded()
         const existing = store.getNode(nodeId)
         if (!existing) {
           sendJson(res, 404, { error: 'Node not found' })
           return
         }
-        consentManager.invalidateForNode(nodeId)
-        const body = await readJsonBody(req)
+        if (body.requestTempHostConsent === true || body.allowExplicitFreeTemp === true) {
+          sendJson(res, 410, { error: '旧版素材授权已失效，请刷新画布。' })
+          return
+        }
+        if (canRecoverVideo(existing)) {
+          sendJson(res, 409, { error: '该视频已有云端任务。请沿用原任务继续查询或下载，避免重复计费。' })
+          return
+        }
+        if (submissions.has(nodeId) || existing.status === 'running' || store.hasActiveTask(nodeId)) {
+          sendJson(res, 409, { error: '该卡片已有正在执行的任务。' })
+          return
+        }
         const nextModel = asString(body.model) ?? existing.model
         const incomingParams = asRecord(body.params)
         const incomingExtra = asRecord(body.extraParams)
@@ -1913,42 +1746,43 @@ export function createStudioRequestHandler(
           return
         }
 
-        const requestedCount = existing.kind === 'image' ? (asNumber(mergedParams.n) ?? 1) : 1
-        const updated = await store.patchNode(nodeId, {
-          status: 'running',
-          prompt: nextPrompt,
-          model: nextModel,
-          params: mergedParams,
-          error: undefined,
-          errorCode: undefined,
-          missingHostLocalPaths: undefined,
-          pendingHostPlanId: undefined,
-          progress: undefined,
-          requestedCount,
-          createdAt: Date.now(),
-          aspectRatio:
-            asString(mergedParams.ratio) ||
-            asString(mergedParams.aspect_ratio) ||
-            existing.aspectRatio,
-        })
+        submissions.add(nodeId)
+        try {
+          const requestedCount = existing.kind === 'image' ? (asNumber(mergedParams.n) ?? 1) : 1
+          const updated = await store.patchNode(nodeId, {
+            status: 'running',
+            taskStage: existing.kind === 'video' ? 'submitting' : undefined,
+            taskId: undefined,
+            prompt: nextPrompt,
+            model: nextModel,
+            params: mergedParams,
+            error: undefined,
+            errorCode: undefined,
+            missingHostLocalPaths: undefined,
+            pendingHostPlanId: undefined,
+            progress: undefined,
+            requestedCount,
+            createdAt: Date.now(),
+            aspectRatio:
+              asString(mergedParams.ratio) ||
+              asString(mergedParams.aspect_ratio) ||
+              existing.aspectRatio,
+          })
 
-        // Legacy `allowExplicitFreeTemp: true` or explicit `requestTempHostConsent: true` NEVER bypasses consent:
-        // it only selects `free-temp` as target so the server builds a real file plan and pauses for user confirmation!
-        const requestTempPlan =
-          body.requestTempHostConsent === true || body.allowExplicitFreeTemp === true
 
-        sendJson(res, 202, { ok: true, node: updated })
+          sendJson(res, 202, { ok: true, node: updated })
 
-        void executeCanvasNodeGraphTask({
-          ctx,
-          config,
-          store,
-          nodeId,
-          consentManager,
-          overrideTargetProvider: requestTempPlan ? 'free-temp' : undefined,
-          forceUploadAllLocals: requestTempPlan,
-          extraReferenceAudioUrl: asString(body.referenceAudioPath),
-        })
+          void executeCanvasNodeGraphTask({
+            workspaceDir,
+            ctx,
+            config,
+            store,
+            nodeId,
+            extraReferenceAudioUrl: asString(body.referenceAudioPath),
+          })
+        } finally {
+          submissions.delete(nodeId)
+        }
         return
       }
 
@@ -1966,7 +1800,6 @@ export function createStudioRequestHandler(
           if (typeof body.selectedIndex === 'number') {
             patch.selectedIndex = body.selectedIndex
           }
-          consentManager.invalidateForNode(nodeId)
           const updated = await store.patchNode(nodeId, patch)
           if (!updated) {
             sendJson(res, 404, { error: 'Node not found' })
@@ -1976,11 +1809,10 @@ export function createStudioRequestHandler(
           return
         }
         if (method === 'DELETE') {
-          consentManager.invalidateForNode(nodeId)
           const deleteFiles = parsedUrl.searchParams.get('deleteFiles') === 'true'
-          const storage = await describeStorageStatus(store.getWorkspaceDir(), config.outputDir)
+          const storage = await describeStorageStatus(workspaceDir, config.outputDir)
           const allowedDeleteRoots = [
-            store.getWorkspaceDir(),
+            workspaceDir,
             storage.effectiveDir,
             ...(storage.customDir ? [storage.customDir] : []),
           ]
@@ -2006,7 +1838,6 @@ export function createStudioRequestHandler(
           })
           return
         }
-        consentManager.invalidateAll()
         store.notifyImageHostUpdated()
         const status = await describeImageHostStatus(ctx, config.imageHost)
         sendJson(res, 200, { ok: true, imageHost: status })
@@ -2021,7 +1852,6 @@ export function createStudioRequestHandler(
             baseConfig: config.imageHost,
             draftPatch: body,
             draftSecretToken: asString(body.secretToken),
-            confirmTempTest: body.confirmTempTest === true,
           })
           sendJson(res, 200, { ok: probe.ok, probe })
         } catch (err) {
@@ -2029,6 +1859,59 @@ export function createStudioRequestHandler(
             error: redactSensitiveUrls(err instanceof Error ? err.message : String(err)),
             errorCode: err instanceof HostAdapterError ? err.errorCode : undefined,
           })
+        }
+        return
+      }
+
+      if (method === 'POST' && subPath === '/upload-binary') {
+        const mime = (req.headers['content-type'] ?? '').split(';')[0]
+        const mediaKind = mime.startsWith('video/') ? 'video' : 'image'
+        const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'video/mp4', 'video/quicktime', 'video/webm']
+        if (!allowed.includes(mime)) {
+          sendJson(res, 415, { error: '不支持此素材格式。' })
+          return
+        }
+        const limit = 512 * 1024 * 1024
+        if (Number(req.headers['content-length']) > limit) {
+          sendJson(res, 413, { error: '本地导入单文件上限为 512 MiB。' })
+          return
+        }
+        const saveTarget = await resolveEffectiveMediaSaveTarget({
+          sessionWorkspaceDir: workspaceDir, defaultOutputDir: config.outputDir, mediaKind,
+        })
+        const path = await prepareOutputFilePath({
+          workspaceDir, defaultOutputDir: saveTarget.effectiveDir,
+          prefix: 'upload', ext: inferExtensionFromMime(mime),
+        })
+        const partial = path + '.part'
+        let size = 0
+        let saved = false
+        let committed = false
+        try {
+          await pipeline(req, new Transform({
+            transform(chunk, _encoding, callback) {
+              size += chunk.length
+              callback(size > limit ? new Error('本地导入单文件上限为 512 MiB。') : null, chunk)
+            },
+          }), createWriteStream(partial, { flags: 'wx' }))
+          const inspected = await inspectMediaFile(partial)
+          if (inspected.mime !== mime || size !== inspected.size || !size) throw new Error('文件内容与声明的媒体格式不一致。')
+          if (mediaKind === 'video') await validateVideoFile(partial, mime)
+          else validateImageBuffer(await readFile(partial), mime)
+          if (res.destroyed) throw new Error('导入已取消。')
+          await rename(partial, path)
+          saved = true
+          const node = await store.upsertNode({
+            id: store.createNodeId('up'), kind: mediaKind, status: 'completed',
+            prompt: basename(parsedUrl.searchParams.get('fileName') ?? '本地上传素材'),
+            model: 'local-upload', params: {}, fileWorkspaceDir: workspaceDir, filePaths: [path], selectedIndex: 0,
+            byteSize: size, source: 'upload', position: store.pickNextPosition(), createdAt: Date.now(),
+          })
+          committed = true
+          sendJson(res, 200, { ok: true, node })
+        } finally {
+          await unlink(partial).catch(() => undefined)
+          if (saved && !committed) await unlink(path).catch(() => undefined)
         }
         return
       }
@@ -2053,12 +1936,12 @@ export function createStudioRequestHandler(
 
         const mediaKind = mime.startsWith('video/') ? 'video' : 'image'
         const saveTarget = await resolveEffectiveMediaSaveTarget({
-          sessionWorkspaceDir: store.getWorkspaceDir(),
+          sessionWorkspaceDir: workspaceDir,
           defaultOutputDir: config.outputDir,
           mediaKind,
         })
         const filePath = await prepareOutputFilePath({
-          workspaceDir: store.getWorkspaceDir(),
+          workspaceDir,
           defaultOutputDir: saveTarget.effectiveDir,
           prefix: source === 'frame-capture' ? 'frame' : 'upload',
           ext,
@@ -2075,6 +1958,7 @@ export function createStudioRequestHandler(
             (source === 'frame-capture' ? '视频截取帧' : '本地上传素材'),
           model: source === 'frame-capture' ? 'frame-capture' : 'local-upload',
           params: {},
+          fileWorkspaceDir: workspaceDir,
           filePaths: [filePath],
           selectedIndex: 0,
           byteSize,
@@ -2120,12 +2004,16 @@ export function createStudioRequestHandler(
         })
 
         sendJson(res, 202, { ok: true, node })
-        void executeCanvasNodeGraphTask({ ctx, config, store, nodeId: node.id, consentManager })
+        void executeCanvasNodeGraphTask({ ctx, config, store, workspaceDir, nodeId: node.id })
         return
       }
 
       if (method === 'POST' && subPath === '/tasks/edit') {
         const body = await readJsonBody(req)
+        if (body.requestTempHostConsent === true || body.allowExplicitFreeTemp === true) {
+          sendJson(res, 410, { error: '旧版素材授权已失效，请刷新画布。' })
+          return
+        }
         const prompt = asString(body.prompt) ?? ''
         const imagePath = asString(body.imagePath)
         const parentNodeIds = Array.isArray(body.parentNodeIds)
@@ -2180,22 +2068,22 @@ export function createStudioRequestHandler(
         }
 
         sendJson(res, 202, { ok: true, node })
-        const requestTempPlan =
-          body.requestTempHostConsent === true || body.allowExplicitFreeTemp === true
         void executeCanvasNodeGraphTask({
+          workspaceDir,
           ctx,
           config,
           store,
           nodeId: node.id,
-          consentManager,
-          overrideTargetProvider: requestTempPlan ? 'free-temp' : undefined,
-          forceUploadAllLocals: requestTempPlan,
         })
         return
       }
 
       if (method === 'POST' && subPath === '/tasks/video') {
         const body = await readJsonBody(req)
+        if (body.requestTempHostConsent === true || body.allowExplicitFreeTemp === true) {
+          sendJson(res, 410, { error: '旧版素材授权已失效，请刷新画布。' })
+          return
+        }
         const prompt = asString(body.prompt)
         if (!prompt) {
           sendJson(res, 400, { error: '请输入生视频提示词 (prompt)' })
@@ -2232,6 +2120,7 @@ export function createStudioRequestHandler(
           id: store.createNodeId('vid'),
           kind: 'video',
           status: 'running',
+          taskStage: 'submitting',
           prompt,
           model,
           params,
@@ -2254,16 +2143,12 @@ export function createStudioRequestHandler(
         }
 
         sendJson(res, 202, { ok: true, node })
-        const requestTempPlan =
-          body.requestTempHostConsent === true || body.allowExplicitFreeTemp === true
         void executeCanvasNodeGraphTask({
+          workspaceDir,
           ctx,
           config,
           store,
           nodeId: node.id,
-          consentManager,
-          overrideTargetProvider: requestTempPlan ? 'free-temp' : undefined,
-          forceUploadAllLocals: requestTempPlan,
           extraReferenceAudioUrl: asString(body.referenceAudioPath),
         })
         return

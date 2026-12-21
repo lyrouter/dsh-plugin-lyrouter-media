@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-lyrouter-media",
-  "version": "0.2.1",
-  "description": "LYRouter 官方 DeepSeek Harness 多模态插件：无限连线画布 Studio、AI 看图提示词润色、文生图/改图/8K 超分与有声视频生成 (Official LYRouter multimodal canvas & agent plugin for DeepSeek Harness).",
+  "version": "0.2.2",
+  "description": "LYRouter Studio 是 LYRouter 为 DeepSeek Harness 推出的官方创作插件。聊天框和画布都能直接生图、改图、生视频，支持多图融合、局部重绘、8K 超分和有声视频生成。",
   "homepage": "https://lyrouter.com",
   "license": "MIT",
   "author": {
@@ -44,9 +44,8 @@
     "dist",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE",
-    "THIRD_PARTY_NOTICES.md",
-    "PRIVACY.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -64,11 +63,12 @@
     "build:host": "tsc -p tsconfig.json",
     "build:client": "node scripts/build-client.mjs",
     "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-client.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --jsx react-jsx --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,DOM.Iterable --skipLibCheck --strict client/studio/main.tsx",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --jsx react-jsx --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,DOM.Iterable --skipLibCheck --strict client/studio/main.tsx client/dsh-entry.ts",
     "studio:dev": "node dist/standalone.js",
     "sync:mirror": "node scripts/sync-mirror.mjs",
     "prepublishOnly": "npm run typecheck && npm run build && npm test",
-    "test": "node tests/verify-contracts.mjs && node --test tests/grid-selection.test.mjs"
+    "test": "node tests/verify-contracts.mjs && node --test tests/*.test.mjs",
+    "test:ui": "node tests/v022-polish-ui.mjs && node tests/v022-release-ui.mjs"
   },
   "dependencies": {
     "yaml": "^2.7.0"

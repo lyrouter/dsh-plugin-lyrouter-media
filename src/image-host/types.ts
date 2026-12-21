@@ -76,9 +76,9 @@ export interface ImageHostStatus {
   schemaVersion: 2
   provider: ImageHostProviderType
   uploadMode: ReferenceUploadMode
-  /** Strictly true ONLY for complete, ready-to-use own storage (NEVER true for `none` or `free-temp`!). */
+  /** Ready-to-use selected service. */
   configured: boolean
-  /** True when user selected `free-temp` (preference saved, still requires per-upload consent every time). */
+  /** Kept for older clients. */
   requiresPerUseConsent: boolean
   hasSecret: boolean
   hasAccessKeyId: boolean
@@ -121,32 +121,4 @@ export interface HostProbeResult {
   errorMessage?: string
   /** Explicitly reminds user that local readback passed, while upstream model network reachability is separate. */
   summary: string
-}
-
-/** Sanitized file summary sent to Studio UI for per-upload consent (NEVER includes absolute host paths). */
-export interface ConsentPlanFileSummary {
-  slotIndex: number
-  role: string
-  fileName: string
-  mediaKind: MediaKind
-  mimeType: string
-  byteSize: number
-  sha256Short: string
-}
-
-/** Sanitized consent plan returned by `GET /nodes/:id/host-plan` (safe for UI & SSE). */
-export interface HostConsentPlanSummary {
-  planId: string
-  nodeId: string
-  targetProvider: 'free-temp'
-  targetDisplayName: string
-  purpose: 'image-edit' | 'video-generate' | 'retry-after-direct-rejection'
-  willSubmitModelTask: boolean
-  model: string
-  fileCount: number
-  totalBytes: number
-  files: ConsentPlanFileSummary[]
-  createdAt: number
-  expiresAt: number
-  note?: string
 }

@@ -1,3 +1,4 @@
+import { DIALOG_POLICY, RESULT_GUIDANCE } from './dialog-policy.js'
 import { stat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -23,7 +24,7 @@ export function createGenerateImageTool(
       `[User Confirmation Policy] If the user did NOT specify a model or key preferences (aspect ratio/size, quality, count) AND did NOT explicitly ask to generate immediately or use defaults: ` +
       `(1) FIRST call lyrouter_list_media_models(category="image") to fetch the live full list of available image models and their supported ratios/tiers/quality; ` +
       `(2) Because interactive question cards only hold ~4 options, FIRST output the COMPLETE list of live available image models in your text message (one concise line per model with its positioning, marking ${config.defaultImageModel} as default), then in the interactive question card offer 4 diverse cross-vendor quick picks (e.g. default ${config.defaultImageModel}, openai/gpt-image-2.6-flare, google/gemini-nano-banana-3, and alibaba/qwen-image-2.0 or minimax/minimax-h3-image-highspeed — using only models present in the live list, avoiding two variants of the same family) plus aspect ratio/size and quality choices aligned to valid model specs, and tell the user they can paste any model ID from the full list into "输入你的答案", reply "使用默认", or open the right-side LYRouter Studio canvas for visual selection. ` +
-      `Skip asking and call immediately whenever the user already specified the model/parameters, explicitly said to generate directly or use defaults, just confirmed in the previous turn, or is running an automated/batch task.`,
+      `Skip asking and call immediately whenever the user already specified the model/parameters, explicitly said to generate directly or use defaults, just confirmed in the previous turn, or is running an automated/batch task. ` + DIALOG_POLICY,
     timeoutMs: config.imageTimeoutMs + 30_000,
     isConcurrencySafe: args => !args.outputPath,
     parameters: {
@@ -106,7 +107,7 @@ export function createGenerateImageTool(
           lines.push(`修订后提示词 (revisedPrompt): ${value.revisedPrompt}`)
         }
         lines.push(
-          '提示：请向用户清晰告知本次实际使用的模型、参数与本地文件路径；该结果已自动同步至右侧 LYRouter Studio 画布，用户可在对话中指定新参数重新生成，或直接在右侧画布可视化切换模型/比例/画质及继续改图、生视频。',
+          RESULT_GUIDANCE,
         )
         return [{ type: 'text', text: lines.join('\n') }]
       },
@@ -115,6 +116,8 @@ export function createGenerateImageTool(
       const endpoint = await resolveLyRouterEndpoint(ctx)
       const workspaceDir = await resolveWorkspaceDir(ctx, exec)
       store?.setWorkspaceDir(workspaceDir)
+      await store?.ensureLoaded()
+      store?.assertWritable()
       const saveTarget = await resolveEffectiveMediaSaveTarget({
         sessionWorkspaceDir: workspaceDir,
         defaultOutputDir: config.outputDir,
@@ -157,6 +160,7 @@ export function createGenerateImageTool(
               ...(args.extraParams ?? {}),
             },
             filePath,
+            fileWorkspaceDir: workspaceDir,
             byteSize: info?.size,
             source: 'agent',
             position: store.pickNextPosition(),

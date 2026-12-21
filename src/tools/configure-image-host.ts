@@ -9,7 +9,6 @@ import type {
   S3AddressingStyle,
 } from '../config.js'
 import {
-  defaultHostConsentManager,
   describeImageHostStatus,
   saveImageHostConfig,
 } from '../image-host.js'
@@ -23,8 +22,7 @@ export function createConfigureImageHostTool(
     name: 'lyrouter_configure_image_host',
     description:
       'Inspect or save reference asset hosting configuration for uploading local reference media when LYRouter upstream models require HTTPS URLs. ' +
-      'Supports none (direct submit), oss (Alibaba Cloud OSS), cos (Tencent Cloud COS), s3 (AWS S3 / S3-compatible), r2 (Cloudflare R2), webhook (custom multipart), or free-temp (tmpfiles.org preference only). ' +
-      'IMPORTANT: Saving provider="free-temp" ONLY stores user preference and NEVER authorizes uploading files; every tmpfiles.org upload still requires interactive per-file consent in LYRouter Studio. ' +
+      'Supports none (direct submit), oss (Alibaba Cloud OSS), cos (Tencent Cloud COS), s3 (AWS S3 / S3-compatible), r2 (Cloudflare R2), webhook (custom multipart), or lyrouter-assets (official LYRouter asset library). ' +
       'Secrets/tokens are stored securely in ctx.credentials, never in plaintext config.',
     timeoutMs: 15_000,
     parameters: {
@@ -36,9 +34,9 @@ export function createConfigureImageHostTool(
       },
       provider: {
         type: 'string',
-        enum: ['none', 'oss', 'cos', 's3', 'r2', 'webhook', 'free-temp'],
+        enum: ['none', 'oss', 'cos', 's3', 'r2', 'webhook', 'lyrouter-assets'],
         description:
-          'Hosting adapter. Prefer own storage (oss / cos / s3 / r2 / webhook). Setting "free-temp" only records preference for tmpfiles.org and does not authorize uploads.',
+          'Hosting adapter. Prefer own storage (oss / cos / s3 / r2 / webhook). Select lyrouter-assets to reuse the LYRouter model API credential.',
       },
       uploadMode: {
         type: 'string',
@@ -149,7 +147,6 @@ export function createConfigureImageHostTool(
           args.secretToken,
           config.imageHost,
         )
-        defaultHostConsentManager.invalidateAll()
         store?.notifyImageHostUpdated()
       }
 

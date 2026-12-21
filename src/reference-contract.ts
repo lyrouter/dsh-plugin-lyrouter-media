@@ -8,14 +8,13 @@ import {
   executePlannedHostUploads,
   ImageHostRequiredError,
   redactSensitiveUrls,
-  type ApprovedUploadGrant,
-  type HostConsentManager,
-  type HostConsentPlanSummary,
   type ImageHostStatus,
   type MediaKind,
   type PlannedUploadFile,
 } from './image-host.js'
-import { sniffImageExtension } from './storage.js'
+import { validateVideoFile, validateImageBuffer } from './storage.js'
+import { resolveModelParamProfile } from './param-profiles.js'
+import { inspectMediaFile, sniffMediaMime } from './media-inspection.js'
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -38,10 +37,10 @@ const MEDIA_MIME_BY_EXT: Record<string, string> = {
 }
 
 /** Per-file threshold for non-Gemini models in `auto` mode when hosting is active. */
-const AUTO_HOST_SINGLE_FILE_BYTES = 4 * 1024 * 1024
+const AUTO_HOST_AUDIO_BYTES = 4 * 1024 * 1024
 
 /** Client-side group raw-bytes threshold for URL-capable Gemini models in `auto` mode. */
-const GEMINI_INLINE_GROUP_LIMIT_BYTES = 22 * 1024 * 1024
+export const AUTO_IMAGE_GROUP_BYTES = 12 * 1024 * 1024
 
 export class ReferenceContractError extends Error {
   readonly code = 'REFERENCE_CONTRACT_ERROR' as const
@@ -109,38 +108,65 @@ async function inspectLocalFile(
 ): Promise<{
   absPath: string
   fileName: string
-  buf: Buffer
+  buf: Buffer | undefined
   byteSize: number
   sha256: string
   mimeType: string
   mediaKind: MediaKind
 }> {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) throw new ReferenceContractError('无法识别参考素材地址，请先导入本地。')
   const absPath = isAbsolute(rawPath) ? normalize(rawPath) : resolve(workspaceDir, rawPath)
-  const buf = await readFile(absPath)
-  const sniffedExt = fallbackKind === 'image' ? sniffImageExtension(buf) : undefined
-  const ext = sniffedExt ? `.${sniffedExt}` : extname(absPath).toLowerCase()
-  const defaultMime =
-    fallbackKind === 'video'
-      ? 'video/mp4'
-      : fallbackKind === 'audio'
-        ? 'audio/mpeg'
-        : 'image/png'
-  const mimeType = MEDIA_MIME_BY_EXT[ext] ?? defaultMime
-  const mediaKind: MediaKind = mimeType.startsWith('video/')
-    ? 'video'
-    : mimeType.startsWith('audio/')
-      ? 'audio'
-      : 'image'
-  const sha256 = createHash('sha256').update(buf).digest('hex')
-  return {
-    absPath,
-    fileName: basename(absPath),
-    buf,
-    byteSize: buf.byteLength,
-    sha256,
-    mimeType,
-    mediaKind,
+  const inspected = await inspectMediaFile(absPath)
+  const mimeType = inspected.mime
+  if (!mimeType || !mimeType.startsWith(fallbackKind + '/')) {
+    throw new ReferenceContractError(`文件「${basename(absPath)}」不是可识别的${fallbackKind}素材。`)
   }
+  const buf = fallbackKind === 'video' ? undefined : await readFile(absPath)
+  if (fallbackKind === 'video') await validateVideoFile(absPath, mimeType)
+  if (fallbackKind === 'image' && buf) validateImageBuffer(buf, mimeType)
+  if (buf && createHash('sha256').update(buf).digest('hex') !== inspected.sha256) throw new ReferenceContractError('参考素材已变化，请重试。')
+  return {
+    absPath, fileName: basename(absPath), buf, byteSize: inspected.size,
+    sha256: inspected.sha256, mimeType, mediaKind: fallbackKind,
+  }
+
+}
+
+function inspectDataUri(raw: string, kind: MediaKind): Awaited<ReturnType<typeof inspectLocalFile>> {
+  const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(raw)
+  if (!match || match[2].length % 4 === 1) throw new ReferenceContractError('参考素材 data URI 无效。')
+  const buf = Buffer.from(match[2], 'base64')
+  const mimeType = match[1].toLowerCase()
+  if (!mimeType.startsWith(kind + '/') || sniffMediaMime(buf) !== mimeType) {
+    throw new ReferenceContractError('参考素材 data URI 的内容与格式不符。')
+  }
+  if (kind === 'image') validateImageBuffer(buf, mimeType)
+  const sha256 = createHash('sha256').update(buf).digest('hex')
+  return { absPath: 'data:' + mimeType + ':' + sha256, fileName: '内联参考素材', buf, byteSize: buf.length, sha256, mimeType, mediaKind: kind }
+}
+
+function decideImageGroup(options: {
+  model: string; status: ImageHostStatus; hasUrl: boolean; bytes: number; localCount: number; force?: boolean
+}): boolean {
+  const { model, status, hasUrl, bytes, localCount, force } = options
+  if (isGemini31FlashImageModel(model)) {
+    if (hasUrl) throw new ReferenceContractError('该模型仅支持内联参考图，请先导入外链图片。')
+    return false
+  }
+  const hostingEnabled = status.uploadMode !== 'data-uri-only' && status.provider !== 'none'
+  const wantUrl = hasUrl || (hostingEnabled && (force || status.uploadMode === 'always-host' || bytes > AUTO_IMAGE_GROUP_BYTES))
+  if (wantUrl && localCount && (!hostingEnabled || !status.configured)) {
+    throw new ImageHostRequiredError({ model, localPaths: [], upstreamMessage: '整组参考图需要 HTTPS 链接，请检查托管配置或先将外链导入本地。' })
+  }
+  return wantUrl
+}
+
+function validateHttps(value: string): void {
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && url.hostname && !url.username && !url.password) return
+  } catch {}
+  throw new ReferenceContractError('参考素材必须使用有效 HTTPS 链接。')
 }
 
 export function isGemini31FlashImageModel(modelId: string): boolean {
@@ -352,7 +378,7 @@ type RawImageSlot =
       raw: string
       absPath: string
       fileName: string
-      buf: Buffer
+      buf: Buffer | undefined
       byteSize: number
       sha256: string
       mimeType: string
@@ -374,14 +400,14 @@ export async function prepareImageEditGroup(options: {
   size?: string
   extraParams?: Record<string, unknown>
   forceUploadAllLocals?: boolean
-  overrideTargetProvider?: 'free-temp'
-  purpose?: HostConsentPlanSummary['purpose']
+  purpose?: string
   nodeId?: string
   taskKind?: 'image' | 'video'
   taskInputSignature?: string
   expectedInputCount?: number
-  consentManager?: HostConsentManager
-  approvedGrant?: ApprovedUploadGrant
+  lyrouterApiKey?: string
+  beforeUpload?: () => Promise<void>
+  onUploadProgress?: (done: number, total: number) => void
   signal?: AbortSignal
 }): Promise<PreparedImageEditGroup> {
   const {
@@ -395,14 +421,11 @@ export async function prepareImageEditGroup(options: {
     size,
     extraParams,
     forceUploadAllLocals,
-    overrideTargetProvider,
     purpose = 'image-edit',
     nodeId,
     taskKind,
     taskInputSignature,
     expectedInputCount,
-    consentManager,
-    approvedGrant,
     signal,
   } = options
 
@@ -416,17 +439,16 @@ export async function prepareImageEditGroup(options: {
   })
 
   const hostStatus = await describeImageHostStatus(ctx, baseConfig)
-  const hasAnyHostOption =
-    hostStatus.uploadMode !== 'data-uri-only' &&
-    (hostStatus.configured ||
-      hostStatus.requiresPerUseConsent ||
-      overrideTargetProvider === 'free-temp')
-
   // Mask is ALWAYS prepared independently as an inline PNG data URI (never uploaded to any host)
   let maskValue: string | undefined
   if (maskInput && maskInput.trim().length > 0) {
     const trimmedMask = maskInput.trim()
     if (trimmedMask.startsWith('data:')) {
+      const mask = inspectDataUri(trimmedMask, 'image')
+      if (model.toLowerCase().includes('nano-banana-3') && mask.mimeType !== 'image/png') throw new ReferenceContractError('Nano Banana 3 蒙版必须为 PNG 图片。')
+      maskValue = trimmedMask
+    } else if (/^https?:\/\//i.test(trimmedMask)) {
+      validateHttps(trimmedMask)
       maskValue = trimmedMask
     } else {
       const maskLocal = await inspectLocalFile(workspaceDir, trimmedMask, 'image')
@@ -439,7 +461,7 @@ export async function prepareImageEditGroup(options: {
           `Nano Banana 3 的蒙版 (mask) 必须为二值 PNG 图片（当前文件实际格式为 ${maskLocal.mimeType}）。`,
         )
       }
-      maskValue = `data:${maskLocal.mimeType};base64,${maskLocal.buf.toString('base64')}`
+      maskValue = `data:${maskLocal.mimeType};base64,${maskLocal.buf!.toString('base64')}`
     }
   }
 
@@ -448,13 +470,14 @@ export async function prepareImageEditGroup(options: {
     sourceInputs.map(async (rawInput): Promise<RawImageSlot> => {
       const trimmed = rawInput.trim()
       if (/^https:\/\//i.test(trimmed)) {
+        validateHttps(trimmed)
         return { kind: 'https', raw: trimmed, mimeType: inferImageMimeFromUrlOrDataUri(trimmed) }
       }
       if (/^http:\/\//i.test(trimmed)) {
         return { kind: 'http', raw: trimmed, mimeType: inferImageMimeFromUrlOrDataUri(trimmed) }
       }
       if (/^data:/i.test(trimmed)) {
-        return { kind: 'data', raw: trimmed, mimeType: inferImageMimeFromUrlOrDataUri(trimmed) }
+        return { kind: 'local', raw: trimmed, ...inspectDataUri(trimmed, 'image') }
       }
       const local = await inspectLocalFile(workspaceDir, trimmed, 'image')
       return { kind: 'local', raw: trimmed, ...local }
@@ -466,9 +489,9 @@ export async function prepareImageEditGroup(options: {
     const sources: PreparedImageSourceItem[] = slots.map(slot => {
       if (slot.kind === 'local') {
         return {
-          value: `data:${slot.mimeType};base64,${slot.buf.toString('base64')}`,
+          value: `data:${slot.mimeType};base64,${slot.buf!.toString('base64')}`,
           mimeType: slot.mimeType,
-          localAbsPath: slot.absPath,
+          localAbsPath: slot.absPath.startsWith('data:') ? undefined : slot.absPath,
           byteSize: slot.byteSize,
           isPublicUrl: false,
         }
@@ -483,66 +506,18 @@ export async function prepareImageEditGroup(options: {
     return { sources, maskValue, hostStatus }
   }
 
-  // Decide which local slots need uploading (Plan phase — 0 network calls!)
   const uploadSlotIndices = new Set<number>()
-
-  if (isGeminiUrlCapableEditModel(model)) {
-    const httpIdx = slots.findIndex(s => s.kind === 'http')
-    if (httpIdx !== -1) {
-      throw new ReferenceContractError(
-        `${model} 使用远程参考图时要求必须为 HTTPS 加密链接（第 ${httpIdx + 1} 张为非加密 http:// 链接）。`,
-      )
-    }
-    for (let i = 0; i < slots.length; i++) {
-      const s = slots[i]!
-      if (s.kind === 'https' && !s.mimeType) {
-        throw new ReferenceContractError(
-          `${model} 第 ${i + 1} 张远程 HTTPS 参考图链接路径无法识别图片格式扩展名（如 .png / .jpg / .webp），请使用带扩展名的图片直链或先将图片导入画布本地。`,
-        )
-      }
-    }
-
-    const hasHttps = slots.some(s => s.kind === 'https')
-    const hasData = slots.some(s => s.kind === 'data')
-    const hasLocal = slots.some(s => s.kind === 'local')
-    const totalLocalBytes = slots.reduce((sum, s) => sum + (s.kind === 'local' ? s.byteSize : 0), 0)
-
-    if (hasHttps && hasData) {
-      throw new ReferenceContractError(
-        `${model} 要求同一请求的所有参考源图传输方式统一（全部内联 data URI 或全部 HTTPS 链接），无法同时混传已有的远程 HTTPS 链接与原始 data URI。`,
-      )
-    }
-    if (hasHttps && hasLocal && !hasAnyHostOption) {
-      throw new ReferenceContractError(
-        `${model} 要求同一请求的所有参考源图统一为内联或统一为 HTTPS 链接。当前同时包含远程 HTTPS 链接与本地图片，且尚未配置可用的托管服务。请先将远程图片导入画布本地，或配置自有存储后重试。`,
-      )
-    }
-
-    const wantGroupHttps =
-      hasHttps ||
-      (!hasData &&
-        hasAnyHostOption &&
-        (Boolean(forceUploadAllLocals) ||
-          hostStatus.uploadMode === 'always-host' ||
-          (hostStatus.uploadMode === 'auto' && totalLocalBytes > GEMINI_INLINE_GROUP_LIMIT_BYTES)))
-
-    if (wantGroupHttps) {
-      slots.forEach((s, idx) => {
-        if (s.kind === 'local') uploadSlotIndices.add(idx)
-      })
-    }
-  } else {
-    // Non-Gemini models: Qwen 2.0, Seedream, MiniMax H3 Image, GPT-Image
-    // Note: choosing `free-temp` does NOT force small local files to upload under `auto` mode!
-    slots.forEach((s, idx) => {
-      if (s.kind !== 'local') return
-      const wantUpload =
-        hasAnyHostOption &&
-        (Boolean(forceUploadAllLocals) ||
-          hostStatus.uploadMode === 'always-host' ||
-          (hostStatus.uploadMode === 'auto' && s.byteSize >= AUTO_HOST_SINGLE_FILE_BYTES))
-      if (wantUpload) uploadSlotIndices.add(idx)
-    })
+  if (slots.some(slot => slot.kind === 'http')) throw new ReferenceContractError('参考图必须使用 HTTPS 链接。')
+  if (isGeminiUrlCapableEditModel(model) && slots.some(slot => slot.kind === 'https' && !slot.mimeType)) {
+    throw new ReferenceContractError('无法识别远程参考图格式，请使用带图片扩展名的 HTTPS 链接或先导入本地。')
+  }
+  const localSlots = slots.filter(slot => slot.kind === 'local')
+  if (decideImageGroup({
+    model, status: hostStatus, hasUrl: slots.some(slot => slot.kind === 'https'),
+    bytes: localSlots.reduce((total, slot) => total + slot.byteSize, 0),
+    localCount: localSlots.length, force: forceUploadAllLocals,
+  })) {
+    slots.forEach((slot, idx) => { if (slot.kind === 'local') uploadSlotIndices.add(idx) })
   }
 
   const slotSummaryHash = createHash('sha256')
@@ -564,7 +539,7 @@ export async function prepareImageEditGroup(options: {
     )
     .digest('hex')
 
-  // Execute planned uploads through single unified policy gate (consent checked BEFORE 1st byte leaves!)
+  // Execute uploads only after whole-batch preflight.
   let urlByAbsPath = new Map<string, string>()
   if (uploadSlotIndices.size > 0) {
     const plannedItems: PlannedUploadFile[] = []
@@ -596,10 +571,9 @@ export async function prepareImageEditGroup(options: {
       taskInputSignature,
       expectedInputCount,
       items: plannedItems,
-      overrideTargetProvider,
+      configVersion: hostStatus.configVersion, lyrouterApiKey: options.lyrouterApiKey,
+      beforeUpload: options.beforeUpload, onUploadProgress: options.onUploadProgress,
       nodeId,
-      consentManager,
-      approvedGrant,
       signal,
     })
     urlByAbsPath = executed.urlByAbsPath
@@ -618,7 +592,7 @@ export async function prepareImageEditGroup(options: {
       if (!url) {
         throw new ReferenceContractError(`第 ${idx + 1} 张参考图未获取到托管链接。`)
       }
-      if (isGeminiUrlCapableEditModel(model) && !/^https:\/\//i.test(url)) {
+      if (!/^https:\/\//i.test(url)) {
         throw new ReferenceContractError(
           `${model} URL 编辑模式要求托管服务返回 https:// 链接，但当前服务返回了非 HTTPS 地址。请改用 HTTPS 自有存储或切换为直接提交。`,
         )
@@ -626,15 +600,15 @@ export async function prepareImageEditGroup(options: {
       return {
         value: url,
         mimeType: slot.mimeType,
-        localAbsPath: slot.absPath,
+        localAbsPath: slot.absPath.startsWith('data:') ? undefined : slot.absPath,
         byteSize: slot.byteSize,
         isPublicUrl: true,
       }
     }
     return {
-      value: `data:${slot.mimeType};base64,${slot.buf.toString('base64')}`,
+      value: `data:${slot.mimeType};base64,${slot.buf!.toString('base64')}`,
       mimeType: slot.mimeType,
-      localAbsPath: slot.absPath,
+      localAbsPath: slot.absPath.startsWith('data:') ? undefined : slot.absPath,
       byteSize: slot.byteSize,
       isPublicUrl: false,
     }
@@ -677,6 +651,14 @@ export function validateVideoReferencePreFlight(options: {
   const refImgCount = referenceImageInputs.length
   const inputRefCount = inputReferenceInputs.length
   const hasAudio = Boolean(referenceAudioInput && referenceAudioInput.trim().length > 0)
+
+  const known = resolveModelParamProfile({ id: model, output_modalities: ['video'] }).supportedParams
+  const roles = [
+    [hasFirst, 'first_frame'], [hasLast, 'last_frame'],
+    [refImgCount > 0, 'reference_image'], [inputRefCount > 0, 'input_reference'], [hasAudio, 'reference_audio'],
+  ] as const
+  // Preserve explicit family-specific diagnostics below. Generic discovery cannot infer extra roles.
+  const knownFamily = /minimax-h3|magi-2|happywan|wan3\.0|wan-3|seedance|happyhorse/.test(lower)
 
   if (hasLast && !hasFirst) {
     throw new ReferenceContractError(
@@ -788,6 +770,11 @@ export function validateVideoReferencePreFlight(options: {
       )
     }
   }
+  if (knownFamily) {
+    const unsupported = roles.find(([used, field]) => used && !known.includes(field))
+    if (unsupported) throw new ReferenceContractError(`当前模型不支持参考素材字段 ${unsupported[1]}。`)
+  }
+
 }
 
 export interface PreparedVideoItem {
@@ -830,15 +817,15 @@ export async function prepareVideoReferences(options: {
   inputReferenceInputs: string[]
   referenceAudioInput?: string
   forceUploadAllLocals?: boolean
-  overrideTargetProvider?: 'free-temp'
-  purpose?: HostConsentPlanSummary['purpose']
+  purpose?: string
   nodeId?: string
   taskKind?: 'image' | 'video'
   taskInputSignature?: string
   expectedInputCount?: number
   extraReferenceAudioUrl?: string
-  consentManager?: HostConsentManager
-  approvedGrant?: ApprovedUploadGrant
+  lyrouterApiKey?: string
+  beforeUpload?: () => Promise<void>
+  onUploadProgress?: (done: number, total: number) => void
   signal?: AbortSignal
 }): Promise<PreparedVideoReferences> {
   const {
@@ -852,15 +839,12 @@ export async function prepareVideoReferences(options: {
     inputReferenceInputs,
     referenceAudioInput,
     forceUploadAllLocals,
-    overrideTargetProvider,
     purpose = 'video-generate',
     nodeId,
     taskKind,
     taskInputSignature,
     expectedInputCount,
     extraReferenceAudioUrl,
-    consentManager,
-    approvedGrant,
     signal,
   } = options
 
@@ -878,9 +862,7 @@ export async function prepareVideoReferences(options: {
   const magiSupportsInlineAudio = lower.includes('magi-2')
   const hasAnyHostOption =
     hostStatus.uploadMode !== 'data-uri-only' &&
-    (hostStatus.configured ||
-      hostStatus.requiresPerUseConsent ||
-      overrideTargetProvider === 'free-temp')
+    hostStatus.configured
 
   const descriptors: VideoSlotDescriptor[] = []
   if (firstFrameInputs[0]) {
@@ -940,27 +922,21 @@ export async function prepareVideoReferences(options: {
         local: Awaited<ReturnType<typeof inspectLocalFile>>
       }
 
-  const inspected: InspectedVideoSlot[] = await Promise.all(
-    descriptors.map(async (desc): Promise<InspectedVideoSlot> => {
+  const inspectSlot = async (desc: VideoSlotDescriptor): Promise<InspectedVideoSlot> => {
       const trimmed = desc.rawInput.trim()
       if (/^https?:\/\//i.test(trimmed)) {
-        if (desc.requirePublicHttpsUrl && !/^https:\/\//i.test(trimmed)) {
+        if (!/^https:\/\//i.test(trimmed)) {
           throw new ReferenceContractError(
             `${desc.roleLabel}要求使用 https:// 加密链接。`,
           )
         }
+        validateHttps(trimmed)
         return { desc, mode: 'existing', item: { value: trimmed, isPublicUrl: true } }
       }
-      if (/^(data:|asset:\/\/)/i.test(trimmed)) {
-        if (desc.requirePublicHttpsUrl) {
-          throw new ReferenceContractError(
-            `${desc.roleLabel}要求公网 https:// 链接，不支持内联 data URI。`,
-          )
-        }
-        return { desc, mode: 'existing', item: { value: trimmed, isPublicUrl: false } }
-      }
-
-      const local = await inspectLocalFile(workspaceDir, trimmed, desc.fallbackKind)
+      if (trimmed.startsWith('asset://')) throw new ReferenceContractError('无法解析参考素材，请先导入本地。')
+      const local = /^data:/i.test(trimmed)
+        ? inspectDataUri(trimmed, desc.fallbackKind)
+        : await inspectLocalFile(workspaceDir, trimmed, desc.fallbackKind)
       if (desc.requirePublicHttpsUrl) {
         if (!hasAnyHostOption) {
           throw new ImageHostRequiredError({
@@ -968,8 +944,8 @@ export async function prepareVideoReferences(options: {
             localPaths: [local.absPath],
             upstreamMessage:
               hostStatus.uploadMode === 'data-uri-only'
-                ? `当前已设为「仅直传，不使用图床」，但${desc.roleLabel}必须使用公网 https:// 链接。请改用自有存储或直接提供可用链接。`
-                : `${desc.roleLabel}必须使用公网 https:// 链接，不支持本地 Base64 直传。请配置自有对象存储（OSS / COS / S3 / R2）或提供可用链接。`,
+                ? `当前已设为「仅直传，不使用图床」，但${desc.roleLabel}必须使用公网 https:// 链接。请切换到 LYRouter 官方素材库、自有存储或直接提供可用链接。`
+                : `${desc.roleLabel}必须使用公网 https:// 链接，不支持本地 Base64 直传。请配置 LYRouter 官方素材库、自有对象存储或提供可用链接。`,
           })
         }
         return { desc, mode: 'local', needUpload: true, local }
@@ -979,10 +955,20 @@ export async function prepareVideoReferences(options: {
         hasAnyHostOption &&
         (Boolean(forceUploadAllLocals) ||
           hostStatus.uploadMode === 'always-host' ||
-          (hostStatus.uploadMode === 'auto' && local.byteSize >= AUTO_HOST_SINGLE_FILE_BYTES))
+          (hostStatus.uploadMode === 'auto' && local.byteSize >= AUTO_HOST_AUDIO_BYTES))
       return { desc, mode: 'local', needUpload, local }
-    }),
-  )
+  }
+  const inspected: InspectedVideoSlot[] = []
+  for (const desc of descriptors) inspected.push(await inspectSlot(desc))
+
+  const pictureSlots = inspected.filter(slot => slot.desc.fallbackKind === 'image')
+  const localPictures = pictureSlots.filter(slot => slot.mode === 'local')
+  const groupHttps = decideImageGroup({
+    model, status: hostStatus, hasUrl: pictureSlots.some(slot => slot.mode === 'existing'),
+    bytes: localPictures.reduce((total, slot) => total + slot.local.byteSize, 0),
+    localCount: localPictures.length, force: forceUploadAllLocals,
+  })
+  for (const slot of localPictures) slot.needUpload = groupHttps
 
   const videoSlotSummaryHash = createHash('sha256')
     .update(
@@ -1035,10 +1021,9 @@ export async function prepareVideoReferences(options: {
       expectedInputCount,
       extraReferenceAudioUrl,
       items: plannedUploads,
-      overrideTargetProvider,
+      configVersion: hostStatus.configVersion, lyrouterApiKey: options.lyrouterApiKey,
+      beforeUpload: options.beforeUpload, onUploadProgress: options.onUploadProgress,
       nodeId,
-      consentManager,
-      approvedGrant,
       signal,
     })
     urlByAbsPath = executed.urlByAbsPath
@@ -1059,25 +1044,13 @@ export async function prepareVideoReferences(options: {
       if (!url) {
         throw new ReferenceContractError(`${slot.desc.roleLabel}未获取到托管链接。`)
       }
-      if (lower.includes('magi-2') && !/^https:\/\//i.test(url)) {
-        resolvedItem = {
-          value: `data:${slot.local.mimeType};base64,${slot.local.buf.toString('base64')}`,
-          localAbsPath: slot.local.absPath,
-          byteSize: slot.local.byteSize,
-          isPublicUrl: false,
-        }
-      } else {
-        resolvedItem = {
-          value: url,
-          localAbsPath: slot.local.absPath,
-          byteSize: slot.local.byteSize,
-          isPublicUrl: true,
-        }
+      resolvedItem = {
+        value: url, localAbsPath: slot.local.absPath.startsWith('data:') ? undefined : slot.local.absPath, byteSize: slot.local.byteSize, isPublicUrl: true,
       }
     } else {
       resolvedItem = {
-        value: `data:${slot.local.mimeType};base64,${slot.local.buf.toString('base64')}`,
-        localAbsPath: slot.local.absPath,
+        value: `data:${slot.local.mimeType};base64,${slot.local.buf!.toString('base64')}`,
+        localAbsPath: slot.local.absPath.startsWith('data:') ? undefined : slot.local.absPath,
         byteSize: slot.local.byteSize,
         isPublicUrl: false,
       }
@@ -1154,7 +1127,7 @@ export function shouldRetryWithImageHostOnUpstreamError(
     hasUnhostedLocals: boolean
   },
 ): boolean {
-  if (!context.hasUnhostedLocals) return false
+  if (!(err instanceof LyRouterApiError) || !context.hasUnhostedLocals) return false
   if (context.hostStatus.uploadMode === 'data-uri-only') return false
   if (isGemini31FlashImageModel(context.model)) return false
 
@@ -1164,7 +1137,7 @@ export function shouldRetryWithImageHostOnUpstreamError(
   const raw = (apiErr?.rawMessage ?? (err instanceof Error ? err.message : String(err))).toLowerCase()
 
   if (
-    code === 'image_url_unsupported' ||
+    ['file_too_large', 'image_too_large', 'image_url_unsupported', 'invalid_image_dimensions'].includes(code) ||
     raw.includes('image_url_unsupported') ||
     raw.includes('must be an https url') ||
     raw.includes('unsupported parameter') ||
@@ -1174,17 +1147,13 @@ export function shouldRetryWithImageHostOnUpstreamError(
     raw.includes('mask') ||
     raw.includes('aspect_ratio') ||
     raw.includes('mutually exclusive') ||
-    raw.includes('does not support') ||
     raw.includes('not supported for this model')
   ) {
     return false
   }
 
   if (
-    status === 413 ||
-    raw.includes('http 413') ||
-    raw.includes('payload too large') ||
-    raw.includes('entity too large')
+    status === 413 && !/(single.file|individual|pixel|dimension|resolution|file too large|image too large)/i.test(raw)
   ) {
     return true
   }

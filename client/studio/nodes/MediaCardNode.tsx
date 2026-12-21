@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import {
   AlertTriangle,
+  AtSign,
   Camera,
   Copy,
   Download,
@@ -14,7 +15,6 @@ import {
   Star,
   Trash2,
   Wand2,
-  X,
   Zap,
 } from 'lucide-react'
 import { mediaFileUrl } from '../api.js'
@@ -29,8 +29,10 @@ export interface MediaCardHandlers {
   onCancel: (nodeId: string) => void
   onDelete: (nodeId: string) => void
   onOpenImageHostForNode: (node: CanvasNodeData) => void
-  onRetryWithFreeTempHost: (node: CanvasNodeData) => void
   onRetryVideoDownload: (node: CanvasNodeData) => void
+  onCopyImage: (node: CanvasNodeData, index: number) => void
+  onRetryNode: (node: CanvasNodeData) => void
+  onUpscale: (node: CanvasNodeData) => void
   onPreviewImage: (node: CanvasNodeData, index?: number) => void
 }
 
@@ -55,14 +57,30 @@ function formatBytes(bytes?: number): string {
   return `${Math.round(bytes / 1024)} KB`
 }
 
+// An upstream poll may stop reporting a percentage while the same task is still running.
+// Keep the visual bar monotonic for this run only. The numeric label always uses the latest poll.
+function VideoProgressBar({ value, label }: { value: number; label: string }) {
+  const fill = useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    const el = fill.current
+    if (el && value > (parseFloat(el.style.width) || 0)) el.style.width = value + '%'
+  }, [value])
+  return (
+    <div className="media-running-progress-track" aria-label={label}>
+      <div ref={fill} className="media-running-progress-fill" />
+    </div>
+  )
+}
+
 export function MediaCardNode({ data, selected }: NodeProps) {
   const { item, isLinkTargetMode, handlers } = data as MediaFlowNodeData
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const [liveSec, setLiveSec] = useState(0)
+  const [now, setNow] = useState(Date.now)
+  const liveSec = Math.max(0, (now - item.createdAt) / 1000)
 
   useEffect(() => {
     if (item.status !== 'pending' && item.status !== 'running') return
-    const update = () => setLiveSec(Math.max(0, (Date.now() - item.createdAt) / 1000))
+    const update = () => setNow(Date.now())
     update()
     const timer = setInterval(update, 500)
     return () => clearInterval(timer)
@@ -75,12 +93,21 @@ export function MediaCardNode({ data, selected }: NodeProps) {
         ? [item.filePath]
         : []
   const activeIdx = Math.min(Math.max(item.selectedIndex ?? 0, 0), Math.max(0, allFiles.length - 1))
-  const activeFileUrl = mediaFileUrl(allFiles[activeIdx])
+  const activeFile = allFiles[activeIdx]
+  const activeFileUrl = mediaFileUrl(activeFile)
+  // The server only records the first output's byte size, even after switching the grid selection.
+  const fileSize = activeIdx === 0 ? formatBytes(item.byteSize) : ''
+  const isUpscale = item.kind === 'image' && item.params.task === 'UPSCALE'
+  const prompt = item.prompt?.trim()
+  const showUpscaleLabel = !prompt && isUpscale && (item.status === 'completed' || item.status === 'draft')
+  const promptText = showUpscaleLabel
+    ? `高清超分放大（${String(item.params.size || '4K')}）`
+    : prompt || (item.status === 'draft' ? '（暂未填写提示词）' : '')
 
   const shortModel = item.model.includes('/') ? item.model.split('/').slice(1).join('/') : item.model
   const titleLabel =
     item.source === 'upload'
-      ? '素材图'
+      ? (item.kind === 'video' ? '视频素材' : '素材图')
       : item.source === 'frame-capture'
         ? '视频截帧'
         : item.kind === 'video'
@@ -108,6 +135,19 @@ export function MediaCardNode({ data, selected }: NodeProps) {
     const dataUri = canvas.toDataURL('image/png')
     handlers.onCaptureVideoFrame(item, dataUri)
   }
+
+  const stage = item.taskStage ?? (item.taskId ? 'rendering' : 'submitting')
+  const stageText = {
+    submitting: '正在提交视频任务…',
+    queued: '云端队列调度中…',
+    rendering: 'AI 视频逐帧渲染中（通常需 1~2 分钟）',
+    downloading: '成片已就绪，正在保存至本地…',
+  }[stage]
+  const hasRealProgress = typeof item.progress === 'number' && item.progress > 0 && item.progress < 100
+  const visualProgress = stage === 'downloading' ? 96 : hasRealProgress
+    ? Math.min(98, Math.max(8, item.progress!))
+    : stage === 'submitting' ? 8 : stage === 'queued' ? Math.min(22, 10 + liveSec * 0.8)
+      : Math.min(90, Math.round(18 + 72 * (1 - Math.exp(-liveSec / 55))))
 
   const totalCount = item.requestedCount ?? Math.max(1, allFiles.length)
   const unitWord = item.kind === 'video' ? '条' : '张'
@@ -143,9 +183,9 @@ export function MediaCardNode({ data, selected }: NodeProps) {
       <div className="media-card-inner">
         <div className="media-card-header">
           <div className="card-badges">
-            <span className={`badge ${item.kind}`}>
+            <span className={`badge ${item.kind}`} title={item.model}>
               {item.kind === 'video' ? <Film size={11} /> : <ImageIcon size={11} />}
-              {titleLabel} · {shortModel}
+              <span>{titleLabel} · {shortModel}</span>
             </span>
             {item.source === 'agent' && <span className="badge agent">Agent</span>}
             {specSummary && <span className="badge meta">{specSummary}</span>}
@@ -170,24 +210,31 @@ export function MediaCardNode({ data, selected }: NodeProps) {
             <div style={{ color: '#e2e8f0', fontWeight: 500 }}>
               {item.kind === 'video' ? '待生成视频节点' : '待生成图片节点'}
             </div>
-            <div>
-              可从左侧图片拖线连入作为参考素材，
-              <br />
-              在下方输入提示词（支持 ✨ AI 润色）后点 <strong>(↑)</strong> 开始生成
-            </div>
+            {isUpscale ? (
+              <div>连接源图后即可放大，无需填写提示词</div>
+            ) : (
+              <div>
+                可从左侧图片拖线连入作为参考素材，
+                <br />
+                在下方输入提示词（支持 ✨ AI 润色）后点 <strong>(↑)</strong> 开始生成
+              </div>
+            )}
           </div>
         ) : item.status === 'pending' || item.status === 'running' ? (
           <div className="skeleton-shimmer">
             <Loader2 size={24} style={{ animation: 'spin 1s linear infinite' }} />
             <div style={{ fontSize: 12.5, color: '#e2e8f0', fontWeight: 500 }}>
-              {item.kind === 'video' ? '视频创作进行中' : `图像生成中 (${totalCount} ${unitWord})`} ·{' '}
+              {item.uploadProgress || (item.kind === 'video' ? stageText : `图像生成中 (${totalCount} ${unitWord})`)} ·{' '}
               {liveSec.toFixed(1)}s
             </div>
-            {item.progress !== undefined && (
+            {hasRealProgress && (
               <div style={{ fontSize: 11, color: '#a5b4fc' }}>进度：{item.progress}%</div>
             )}
+            {item.kind === 'video' && (
+              <VideoProgressBar key={item.createdAt} label={stageText} value={visualProgress} />
+            )}
             <div style={{ fontSize: 11, color: '#94a3b8' }}>
-              云端已受理生成中，完成后自动显示
+              {item.uploadProgress ? '参考素材准备完成后将自动提交' : '生成中，完成后自动显示'}
             </div>
           </div>
         ) : item.status === 'failed' ? (
@@ -210,7 +257,7 @@ export function MediaCardNode({ data, selected }: NodeProps) {
                 }
               />
               {item.errorCode === 'IMAGE_HOST_CONSENT_REQUIRED'
-                ? '等待确认上传到 tmpfiles.org'
+                ? '旧任务待重新生成'
                 : item.errorCode === 'IMAGE_HOST_REQUIRED'
                   ? '需要托管参考素材'
                   : item.errorCode === 'VIDEO_POLL_FAILED'
@@ -226,6 +273,7 @@ export function MediaCardNode({ data, selected }: NodeProps) {
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                   <button
                     className="mini-btn amber"
+                    data-card-recover-video
                     onClick={e => {
                       e.stopPropagation()
                       handlers.onRetryVideoDownload(item)
@@ -248,18 +296,15 @@ export function MediaCardNode({ data, selected }: NodeProps) {
                     handlers.onOpenImageHostForNode(item)
                   }}
                 >
-                  <Settings size={11} /> 配置自有存储
-                </button>
-                <button
-                  className="mini-btn"
-                  onClick={e => {
-                    e.stopPropagation()
-                    handlers.onRetryWithFreeTempHost(item)
-                  }}
-                >
-                  <Zap size={11} /> 查看文件并授权本次上传
+                  <Settings size={11} /> 配置参考素材托管
                 </button>
               </div>
+            )}
+            {!['IMAGE_HOST_REQUIRED', 'IMAGE_HOST_CONSENT_REQUIRED', 'VIDEO_DOWNLOAD_FAILED', 'VIDEO_POLL_FAILED'].includes(item.errorCode ?? '') && (
+              <button className="mini-btn" data-card-retry onClick={e => {
+                e.stopPropagation()
+                handlers.onRetryNode(item)
+              }}>↻ 原参数重试{item.kind === 'video' && '（新任务可能再次计费）'}</button>
             )}
           </div>
         ) : allFiles.length > 1 && item.kind === 'image' ? (
@@ -361,90 +406,107 @@ export function MediaCardNode({ data, selected }: NodeProps) {
         {item.status === 'completed' && item.source !== 'upload' && item.source !== 'frame-capture' && (
           <div className="card-status-footer">
             <span>
-              <span className="card-status-ok">真实生成完成</span>
-              {item.elapsedMs ? ` · 已用时 ${formatDurationText(item.elapsedMs)}` : ''}
+              <span className="card-status-ok">已完成</span>
+              {item.elapsedMs ? ` · ${formatDurationText(item.elapsedMs)}` : ''}
             </span>
-            <span>
-              已完成 {allFiles.length}/{Math.max(allFiles.length, totalCount)} {unitWord}
+            <span title={allFiles.length < totalCount ? `请求 ${totalCount} ${unitWord}，返回 ${allFiles.length} ${unitWord}` : undefined}>
+              {allFiles.length > 1 ? `共 ${allFiles.length} ${unitWord}` : fileSize}
             </span>
           </div>
         )}
 
-        <div className="card-prompt" title={item.prompt}>
-          {item.prompt || '（暂未填写提示词）'}
-        </div>
+        {promptText && (
+          <div className={`card-prompt${showUpscaleLabel ? ' card-upscale-label' : ''}`} title={promptText}>
+            {promptText}
+          </div>
+        )}
 
         {item.status === 'completed' && (
-          <div className="card-actions">
-            {item.kind === 'image' && (
-              <>
+          <div className="card-actions card-actions-bar nodrag" onClick={e => e.stopPropagation()}>
+            <div className="card-actions-primary">
+              {item.kind === 'image' ? (
+                <>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    title="将此图作为源图，新建改图卡片"
+                    onClick={() => handlers.onSpawnDownstream(item, 'image')}
+                  >
+                    <Wand2 size={11} /> 改图
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    title="将此图作为首帧，新建视频卡片"
+                    onClick={() => handlers.onSpawnDownstream(item, 'video')}
+                  >
+                    <Film size={11} /> 生视频
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    data-spawn-action="upscale"
+                    title="高清超分放大"
+                    onClick={() => handlers.onUpscale(item)}
+                  >
+                    <Zap size={11} /> 超分
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    title="将此视频作为参考，新建视频卡片"
+                    onClick={() => handlers.onSpawnDownstream(item, 'video')}
+                  >
+                    <Film size={11} /> 续拍
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    title="截取当前帧并新建图片卡片"
+                    onClick={handleCaptureFrame}
+                  >
+                    <Camera size={11} /> 截帧
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="card-actions-tools">
+              {item.kind === 'image' && activeFileUrl && (
                 <button
-                  className="mini-btn"
-                  title="在右侧自动新建一个图片创作节点并连入此图"
-                  onClick={e => {
-                    e.stopPropagation()
-                    handlers.onSpawnDownstream(item, 'image')
-                  }}
+                  type="button"
+                  className="mini-btn icon-only"
+                  data-card-copy-image
+                  title="复制图片到剪贴板"
+                  aria-label="复制图片到剪贴板"
+                  onClick={() => handlers.onCopyImage(item, activeIdx)}
                 >
-                  <Wand2 size={11} /> 衍生改图
+                  <Copy size={12} />
                 </button>
-                <button
-                  className="mini-btn"
-                  title="在右侧自动新建一个视频创作节点并将此图连为首帧"
-                  onClick={e => {
-                    e.stopPropagation()
-                    handlers.onSpawnDownstream(item, 'video')
-                  }}
-                >
-                  <Film size={11} /> 衍生生视频
-                </button>
-              </>
-            )}
-            {item.kind === 'video' && (
-              <>
-                <button
-                  className="mini-btn"
-                  title="以该视频作为参考视频，在右侧新建一个下游视频创作节点"
-                  onClick={e => {
-                    e.stopPropagation()
-                    handlers.onSpawnDownstream(item, 'video')
-                  }}
-                >
-                  <Film size={11} /> 衍生视频
-                </button>
-                <button
-                  className="mini-btn"
-                  title="将当前视频画面截取为新图片节点，方便继续往右拉线续拍下一镜"
-                  onClick={e => {
-                    e.stopPropagation()
-                    handleCaptureFrame()
-                  }}
-                >
-                  <Camera size={11} /> 截取当前帧
-                </button>
-              </>
-            )}
-            <button
-              className="mini-btn"
-              title="复制工作区相对路径，粘贴给左侧 DeepSeek Agent 直接引用"
-              onClick={e => {
-                e.stopPropagation()
-                handlers.onCopyPathForAgent(item)
-              }}
-            >
-              <Copy size={11} /> 引用给 Agent
-            </button>
-            {activeFileUrl && (
-              <a
-                className="mini-btn"
-                href={activeFileUrl}
-                download
-                style={{ textDecoration: 'none' }}
-                onClick={e => e.stopPropagation()}
+              )}
+              <button
+                type="button"
+                className="mini-btn icon-only"
+                title="复制本地路径供左侧对话 Agent 引用"
+                aria-label="引用给 Agent"
+                onClick={() => handlers.onCopyPathForAgent({ ...item, filePath: activeFile })}
               >
-                <Download size={11} /> {formatBytes(item.byteSize) || '下载'}
-              </a>
-            )}
+                <AtSign size={12} />
+              </button>
+              {activeFileUrl && (
+                <a
+                  className="mini-btn icon-only"
+                  href={activeFileUrl}
+                  download
+                  title={fileSize ? `下载原文件 (${fileSize})` : '下载原文件'}
+                  aria-label="下载原文件"
+                >
+                  <Download size={12} />
+                </a>
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -1,3 +1,4 @@
+import { DIALOG_POLICY, RESULT_GUIDANCE } from './dialog-policy.js'
 import { stat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -29,7 +30,7 @@ export function createEditImageTool(
       `[User Confirmation Policy] If the user did NOT specify an edit model or output preferences (aspect ratio/resolution such as 1K/2K/4K or 8K UPSCALE) AND did NOT explicitly ask to edit immediately or use defaults: ` +
       `(1) FIRST call lyrouter_list_media_models(category="edit") to fetch the live full list of available image-edit models and their supported ratios/tiers; ` +
       `(2) Because interactive question cards only hold ~4 options, FIRST output the COMPLETE list of live available edit models in your text message (one concise line per model, marking ${config.defaultEditModel} as default), then in the interactive question card offer 4 diverse cross-vendor quick picks (e.g. default ${config.defaultEditModel}, google/gemini-nano-banana-3, openai/gpt-image-2.6-flare, alibaba/qwen-image-2.0 — using only models present in the live list, avoiding two variants of the same family) plus valid output resolution/ratio options, and note they can paste any model ID from the full list into "输入你的答案", reply "使用默认", or open the right-side LYRouter Studio canvas to wire multiple reference images visually. ` +
-      `Skip asking and call immediately whenever the user already specified the model/parameters, explicitly said to run directly or use defaults, just confirmed in the previous turn, or is running an automated/batch task.`,
+      `Skip asking and call immediately whenever the user already specified the model/parameters, explicitly said to run directly or use defaults, just confirmed in the previous turn, or is running an automated/batch task. ` + DIALOG_POLICY,
     timeoutMs: config.imageTimeoutMs + 30_000,
     isConcurrencySafe: args => !args.outputPath,
     parameters: {
@@ -64,6 +65,7 @@ export function createEditImageTool(
         type: 'string',
         description: 'Optional aspect ratio (e.g. "16:9", "1:1").',
       },
+      watermark: { type: 'boolean', description: 'Optional watermark toggle; defaults off when supported.' },
       extraParams: {
         type: 'object',
         additionalProperties: true,
@@ -111,7 +113,7 @@ export function createEditImageTool(
           lines.push(`修订后提示词 (revisedPrompt): ${value.revisedPrompt}`)
         }
         lines.push(
-          '提示：请向用户清晰告知本次实际使用的改图模型、参数与本地文件路径；该结果已自动同步至右侧 LYRouter Studio 画布并保留参考连线，用户可在对话中指定新参数重做，或直接在右侧画布继续微调/衍生视频。',
+          RESULT_GUIDANCE,
         )
         return [{ type: 'text', text: lines.join('\n') }]
       },
@@ -120,6 +122,8 @@ export function createEditImageTool(
       const endpoint = await resolveLyRouterEndpoint(ctx)
       const workspaceDir = await resolveWorkspaceDir(ctx, exec)
       store?.setWorkspaceDir(workspaceDir)
+      await store?.ensureLoaded()
+      store?.assertWritable()
 
       const model = args.model?.trim() || config.defaultEditModel
       const saveTarget = await resolveEffectiveMediaSaveTarget({
@@ -131,11 +135,12 @@ export function createEditImageTool(
       const allMedia = await client.listMediaModels('all', exec.signal).catch(() => undefined)
       const modelMeta = allMedia?.find(m => m.id === model)
       const orderedSourcePaths = [args.imagePath, ...(args.extraImagePaths ?? [])]
-      const extraParams = args.extraParams as Record<string, unknown> | undefined
+      const extraParams = { ...(args.extraParams as Record<string, unknown> | undefined), ...(typeof args.watermark === 'boolean' ? { watermark: args.watermark, aigc_watermark: args.watermark } : {}) }
 
       let preparedGroup = await prepareImageEditGroup({
         ctx,
         baseConfig: config.imageHost,
+          lyrouterApiKey: endpoint.apiKey,
         workspaceDir,
         model,
         modelMeta,
@@ -171,7 +176,7 @@ export function createEditImageTool(
         result = await runEditGroup(preparedGroup)
       } catch (err) {
         const unhostedLocals = preparedGroup.sources.filter(
-          r => !r.isPublicUrl && Boolean(r.localAbsPath),
+          r => !r.isPublicUrl,
         )
         const localSizes = preparedGroup.sources.map(s => s.byteSize ?? 0)
         if (
@@ -185,6 +190,7 @@ export function createEditImageTool(
             preparedGroup = await prepareImageEditGroup({
               ctx,
               baseConfig: config.imageHost,
+          lyrouterApiKey: endpoint.apiKey,
               workspaceDir,
               model,
               modelMeta,
@@ -204,7 +210,7 @@ export function createEditImageTool(
             })
             throw new ImageHostRequiredError({
               model,
-              localPaths: unhostedLocals.map(r => r.localAbsPath!),
+              localPaths: unhostedLocals.flatMap(r => r.localAbsPath ? [r.localAbsPath] : []),
               upstreamMessage: enriched.message,
             })
           }
@@ -217,10 +223,15 @@ export function createEditImageTool(
       }
 
       if (store) {
-        const parentNodes = preparedGroup.sources
-          .map(s => (s.localAbsPath ? store.findNodeByFilePath(s.localAbsPath) : undefined))
-          .filter((n): n is NonNullable<typeof n> => Boolean(n))
-        const parentIds = parentNodes.map(n => n.id)
+        const sources = [...preparedGroup.sources.map((source, index) => ({ path: source.localAbsPath ?? orderedSourcePaths[index], role: index === 0 ? 'edit_source' as const : 'edit_extra' as const })),
+          ...(args.maskPath ? [{ path: args.maskPath, role: 'mask' as const }] : [])]
+        const unlinked: Array<{path: string; role: string; index: number}> = []
+        const parentNodes = sources.flatMap((source, index) => {
+          const hit = source.path ? store.findNodeOutputByFilePath(source.path) : undefined
+          if (!hit && source.path) unlinked.push({ path: source.path, role: source.role, index })
+          return hit ? [{ ...hit, role: source.role }] : []
+        })
+        const parentIds = parentNodes.map(parent => parent.node.id)
         for (const filePath of result.filePaths) {
           const info = await stat(filePath).catch(() => undefined)
           const node = await store.upsertNode({
@@ -232,9 +243,11 @@ export function createEditImageTool(
             params: {
               size: args.size,
               aspect_ratio: args.aspectRatio,
-              ...(args.extraParams ?? {}),
+              ...extraParams,
+              ...(unlinked.length ? { _agentUnlinkedImageRefs: unlinked } : {}),
             },
             filePath,
+            fileWorkspaceDir: workspaceDir,
             byteSize: info?.size,
             source: 'agent',
             position: store.pickNextPosition(parentIds.length > 0 ? parentIds : undefined),
@@ -244,9 +257,10 @@ export function createEditImageTool(
           })
           for (let i = 0; i < parentNodes.length; i++) {
             await store.connectEdge({
-              source: parentNodes[i]!.id,
+              source: parentNodes[i]!.node.id,
               target: node.id,
-              role: i === 0 ? 'edit_source' : 'edit_extra',
+              sourceIndex: parentNodes[i]!.sourceIndex,
+              role: parentNodes[i]!.role,
             })
           }
         }

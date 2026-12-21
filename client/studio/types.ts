@@ -1,3 +1,4 @@
+export type { PromptEnhancePreset } from '../../src/prompt-enhance.js'
 export type MediaCategory = 'image' | 'edit' | 'video'
 
 export type CanvasEdgeRole =
@@ -103,7 +104,9 @@ export interface CanvasNodeData {
   requestedCount?: number
   byteSize?: number
   taskId?: string
+  taskStage?: 'submitting' | 'queued' | 'rendering' | 'downloading'
   progress?: number
+  uploadProgress?: string
   error?: string
   errorCode?:
     | 'IMAGE_HOST_REQUIRED'
@@ -145,6 +148,7 @@ export interface StoragePresetItem {
 }
 
 export interface StorageStatusSnapshot {
+  workspaceFallback?: boolean
   mode: 'workspace' | 'custom'
   customDir?: string
   workspaceSubDir: string
@@ -163,7 +167,7 @@ export interface ProbeStageResult {
 }
 
 export interface HostProbeResult {
-  provider: 'oss' | 'cos' | 's3' | 'r2' | 'webhook' | 'free-temp'
+  provider: 'oss' | 'cos' | 's3' | 'r2' | 'webhook' | 'lyrouter-assets'
   ok: boolean
   upload: ProbeStageResult
   read: ProbeStageResult
@@ -173,32 +177,6 @@ export interface HostProbeResult {
   errorCode?: string
   errorMessage?: string
   summary: string
-}
-
-export interface ConsentPlanFileSummary {
-  slotIndex: number
-  role: string
-  fileName: string
-  mediaKind: 'image' | 'audio' | 'video'
-  mimeType: string
-  byteSize: number
-  sha256Short: string
-}
-
-export interface HostConsentPlanSummary {
-  planId: string
-  nodeId: string
-  targetProvider: 'free-temp'
-  targetDisplayName: string
-  purpose: 'image-edit' | 'video-generate' | 'retry-after-direct-rejection'
-  willSubmitModelTask: boolean
-  model: string
-  fileCount: number
-  totalBytes: number
-  files: ConsentPlanFileSummary[]
-  createdAt: number
-  expiresAt: number
-  note?: string
 }
 
 export interface StudioStatusResponse {
@@ -213,7 +191,7 @@ export interface StudioStatusResponse {
   }
   imageHost: {
     schemaVersion?: 2
-    provider: 'none' | 'oss' | 'cos' | 's3' | 'r2' | 'webhook' | 'free-temp'
+    provider: 'none' | 'oss' | 'cos' | 's3' | 'r2' | 'webhook' | 'lyrouter-assets'
     uploadMode: 'auto' | 'always-host' | 'data-uri-only'
     configured: boolean
     requiresPerUseConsent: boolean

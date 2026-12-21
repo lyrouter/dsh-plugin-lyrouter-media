@@ -53,7 +53,7 @@ export function AdvancedParamsDrawer({
                     <input
                       type="checkbox"
                       checked={val === true}
-                      onChange={e => onChangeValue(field.key, e.target.checked ? true : undefined)}
+                      onChange={e => onChangeValue(field.key, field.key === 'watermark' || field.key === 'aigc_watermark' ? e.target.checked : e.target.checked ? true : undefined)}
                     />
                     <span style={{ fontSize: 12, color: '#cbd5e1' }}>
                       {val === true ? '已开启 (true)' : '默认 / 关闭'}

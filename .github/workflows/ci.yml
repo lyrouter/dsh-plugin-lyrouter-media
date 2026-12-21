@@ -21,4 +21,11 @@ jobs:
       - run: pnpm run build
       - run: git diff --exit-code -- THIRD_PARTY_NOTICES.md
       - run: pnpm test
+      - name: Run offline Studio browser scenarios
+        run: |
+          npm install --prefix "$RUNNER_TEMP/studio-ui" --no-save --no-package-lock --ignore-scripts playwright@1.62.1
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/studio-ui/node_modules/playwright/index.mjs"
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -x "$CHROME_BIN"
+          pnpm run test:ui
       - run: pnpm pack --dry-run

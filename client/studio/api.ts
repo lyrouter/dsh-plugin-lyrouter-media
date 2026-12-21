@@ -1,10 +1,10 @@
 import type {
   CanvasBoardSnapshot,
+  PromptEnhancePreset,
   CanvasEdgeData,
   CanvasEdgeRole,
   CanvasNodeData,
   ChatModelItem,
-  HostConsentPlanSummary,
   HostProbeResult,
   ModelParamProfile,
   StorageStatusSnapshot,
@@ -12,6 +12,7 @@ import type {
 } from './types.js'
 
 const BASE = '/api/lyrouter-media'
+const sessionId = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('sessionId')
 
 export function mediaFileUrl(filePath?: string): string {
   if (!filePath) return ''
@@ -23,6 +24,17 @@ export function mediaFileUrl(filePath?: string): string {
     return filePath
   }
   return `${BASE}/files?path=${encodeURIComponent(filePath)}`
+}
+
+export interface PluginVersionInfo {
+  currentVersion: string
+  latestVersion?: string
+  hasUpdate: boolean
+  state: 'update' | 'latest' | 'unavailable'
+  registry?: string
+  mirrorLagging?: boolean
+  lastSuccessAt?: number
+  retryAfterMs: number
 }
 
 export class ApiRequestError extends Error {
@@ -40,6 +52,7 @@ async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(sessionId ? { 'X-LYRouter-Session': sessionId } : {}),
       ...(init?.headers ?? {}),
     },
   })
@@ -81,14 +94,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(dir ? { dir } : {}),
     }),
-  checkPluginVersion: () =>
-    jsonRequest<{
-      currentVersion: string
-      latestVersion: string
-      hasUpdate: boolean
-      registry?: string
-    }>('/version-check'),
-  getModels: () => jsonRequest<{ count: number; models: ModelParamProfile[] }>('/models'),
+  checkPluginVersion: (force = false) =>
+    jsonRequest<PluginVersionInfo>(`/version-check?force=${force}`),
+  getModels: (force = false) => jsonRequest<{ count: number; models: ModelParamProfile[] }>(force ? '/models?force=true' : '/models'),
   getChatModels: () => jsonRequest<{ count: number; models: ChatModelItem[] }>('/chat-models'),
   getBoard: () => jsonRequest<CanvasBoardSnapshot>('/board'),
 
@@ -144,30 +152,12 @@ export const api = {
       params?: Record<string, unknown>
       extraParams?: Record<string, unknown>
       referenceAudioPath?: string
-      requestTempHostConsent?: boolean
     },
   ) =>
     jsonRequest<{ ok: boolean; node: CanvasNodeData }>(`/nodes/${encodeURIComponent(nodeId)}/run`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-
-  getNodeHostPlan: (nodeId: string) =>
-    jsonRequest<{ ok: boolean; plan: HostConsentPlanSummary }>(
-      `/nodes/${encodeURIComponent(nodeId)}/host-plan`,
-    ),
-
-  submitNodeHostDecision: (
-    nodeId: string,
-    payload: { planId?: string; decision: 'approve' | 'cancel' },
-  ) =>
-    jsonRequest<{ ok: boolean; cancelled?: boolean; node?: CanvasNodeData }>(
-      `/nodes/${encodeURIComponent(nodeId)}/host-decision`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-    ),
 
   deleteNode: (nodeId: string, deleteFiles = false) =>
     jsonRequest<{
@@ -215,6 +205,12 @@ export const api = {
   enhancePrompt: (payload: {
     prompt: string
     mode: 'image' | 'edit' | 'video'
+    preset?: PromptEnhancePreset
+    targetModel?: string
+    aspectRatio?: string
+    size?: string
+    transparentBackground?: boolean
+    generateAudio?: boolean
     referenceNodeIds?: string[]
     referencePaths?: string[]
     referenceDescriptors?: Array<{
@@ -232,9 +228,18 @@ export const api = {
       enhancedPrompt: string
       modelUsed: string
       usedVision: boolean
+      intentLabel?: string
     }>('/prompt/enhance', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  uploadLocalFile: (file: File) =>
+    jsonRequest<{ ok: boolean; node: CanvasNodeData }>(`/upload-binary?fileName=${encodeURIComponent(file.name)}`, {
+      method: 'POST', headers: { 'Content-Type': file.type || ({
+        mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', png: 'image/png',
+        jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp',
+      } as Record<string, string>)[file.name.split('.').pop()?.toLowerCase() ?? ''] || 'application/octet-stream' }, body: file,
     }),
 
   uploadMedia: (payload: {
@@ -294,6 +299,7 @@ export const api = {
 
 export type StudioSseEvent =
   | { type: 'board:sync'; board: CanvasBoardSnapshot }
+  | { type: 'board:warning'; message: string }
   | { type: 'node:upsert'; node: CanvasNodeData }
   | { type: 'node:delete'; nodeId: string }
   | { type: 'edge:upsert'; edge: CanvasEdgeData }

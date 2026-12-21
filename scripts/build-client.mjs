@@ -1,6 +1,6 @@
 import { writeNotices } from './notices.mjs'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,6 +16,8 @@ const clientOutDir = join(rootDir, 'dist', 'client')
 
 await mkdir(studioAssetsDir, { recursive: true })
 await mkdir(clientOutDir, { recursive: true })
+const manifest = JSON.parse(await readFile(join(rootDir, 'package.json'), 'utf8'))
+await writeFile(join(rootDir, 'dist', 'plugin-version.json'), JSON.stringify({ version: manifest.version }) + '\n')
 
 // 1. Build Studio SPA (React + @xyflow/react + CSS)
 const studio = await esbuild.build({
@@ -48,7 +50,7 @@ const studioHtml = `<!doctype html>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>LYRouter Studio · 多模态无限画布</title>
+    <title>LYRouter Studio</title>
     <link rel="stylesheet" href="/api/lyrouter-media/studio/assets/studio.css?v=${buildRev}" />
   </head>
   <body>
@@ -79,4 +81,10 @@ const sidebar = await esbuild.build({
 })
 
 await writeNotices(rootDir, [studio, sidebar])
+// Keep the offline guides and notices with the built software, including their relative links.
+// Only distribute the reviewed text files, never the entire working documentation directory.
+await mkdir(join(rootDir, 'dist', 'docs'), { recursive: true })
+for (const file of ['THIRD_PARTY_NOTICES.md', 'PRIVACY.md', 'docs/installation.md', 'docs/tools.md', 'docs/image-host.md']) {
+  await copyFile(join(rootDir, file), join(rootDir, 'dist', file))
+}
 console.log('Built Studio SPA -> dist/studio/ and DSH client entry -> dist/client/dsh-entry.js')

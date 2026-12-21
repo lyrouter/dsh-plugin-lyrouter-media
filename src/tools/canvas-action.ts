@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { CanvasEdgeRole, CanvasStore } from '../canvas-store.js'
 import type { LyRouterMediaConfig } from '../config.js'
+import { resolveWorkspaceDir } from '../storage.js'
 import { describeStorageStatus } from '../storage-config.js'
 
 const VALID_EDGE_ROLES = new Set<CanvasEdgeRole>([
@@ -16,7 +17,7 @@ const VALID_EDGE_ROLES = new Set<CanvasEdgeRole>([
 ])
 
 export function createCanvasActionTool(
-  _ctx: Context,
+  ctx: Context,
   config: LyRouterMediaConfig,
   store: CanvasStore,
 ): ToolDefinition {
@@ -118,13 +119,14 @@ export function createCanvasActionTool(
         return [{ type: 'text', text: String(value.summary ?? 'Canvas action completed.') }]
       },
     },
-    async execute(args) {
+    async execute(args, exec) {
       await store.ensureLoaded()
       const action = args.action
 
       if (action === 'list_nodes') {
         const snapshot = store.getSnapshot()
-        const storage = await describeStorageStatus(store.getWorkspaceDir(), config.outputDir)
+        const workspaceDir = await resolveWorkspaceDir(ctx, exec)
+        const storage = await describeStorageStatus(workspaceDir, config.outputDir)
         const nodes = snapshot.nodes.map(n => ({
           id: n.id,
           kind: n.kind,
@@ -257,9 +259,10 @@ export function createCanvasActionTool(
         if (!args.nodeId) {
           throw new Error('delete_node 需要提供 nodeId。')
         }
-        const storage = await describeStorageStatus(store.getWorkspaceDir(), config.outputDir)
+        const workspaceDir = await resolveWorkspaceDir(ctx, exec)
+        const storage = await describeStorageStatus(workspaceDir, config.outputDir)
         const allowedDeleteRoots = [
-          store.getWorkspaceDir(),
+          workspaceDir,
           storage.effectiveDir,
           ...(storage.customDir ? [storage.customDir] : []),
         ]

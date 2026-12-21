@@ -2,7 +2,7 @@ import type { ImageHostConfig } from '../config.js'
 import { createCosAdapter } from './providers/cos.js'
 import { createOssAdapter } from './providers/oss.js'
 import { createS3OrR2Adapter } from './providers/s3.js'
-import { createTmpfilesAdapter } from './providers/tmpfiles.js'
+import { createLyRouterAssetsAdapter } from './providers/lyrouter-assets.js'
 import { createWebhookAdapter } from './providers/webhook.js'
 import { HostAdapterError, type HostAdapter, type HostId } from './types.js'
 
@@ -27,8 +27,8 @@ export function createHostAdapter(
       return createS3OrR2Adapter('r2', cfg, secret)
     case 'webhook':
       return createWebhookAdapter(cfg, secret)
-    case 'free-temp':
-      return createTmpfilesAdapter()
+    case 'lyrouter-assets':
+      return createLyRouterAssetsAdapter(secret)
     default:
       throw new HostAdapterError({
         provider: 'webhook',
@@ -53,8 +53,8 @@ export function getHostDisplayName(provider: string): string {
       return 'Cloudflare R2'
     case 'webhook':
       return '自定义 Multipart Webhook'
-    case 'free-temp':
-      return 'tmpfiles.org（第三方免费临时托管）'
+    case 'lyrouter-assets':
+      return 'LYRouter 官方素材库'
     default:
       return String(provider)
   }

@@ -1,3 +1,5 @@
+import { PRESET_LABELS, type PromptEnhancePreset } from '../../../src/prompt-enhance.js'
+import { clipboardImageFiles } from '../utils/clipboard.js'
 import React, { useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
@@ -7,7 +9,9 @@ import {
   Film,
   Image as ImageIcon,
   Loader2,
-  MoreHorizontal,
+  LocateFixed,
+  SlidersHorizontal,
+  WandSparkles,
   Plus,
   RotateCcw,
   Sparkles,
@@ -23,9 +27,12 @@ import type {
   ChatModelItem,
   ConnectedReferenceItem,
   ModelParamProfile,
+  ParamFieldSpec,
 } from '../types.js'
 import { AdvancedParamsDrawer } from './AdvancedParamsDrawer.js'
 import { AspectResolutionPicker } from './AspectResolutionPicker.js'
+import { AssetStrip } from './AssetStrip.js'
+import { revealMention } from './picker-scroll.js'
 
 export interface PendingMentionInsertion {
   placeholder: string
@@ -41,12 +48,18 @@ interface Props {
   onToggleCollapsed?: () => void
   /** Currently selected canvas node (undefined = pure standalone creation mode!). */
   activeNode?: CanvasNodeData
+  targetNode?: CanvasNodeData
+  onFocusTarget: (id: string) => void
+  onSpawnEdit: () => void
   /** Incoming wired references into `activeNode`. */
   connectedRefs: ConnectedReferenceItem[]
+  canUpscale: boolean
   /** Mode used when in standalone creation mode ('image' | 'video'). */
   standaloneKind: 'image' | 'video'
   onChangeStandaloneKind: (kind: 'image' | 'video') => void
   onDeselectNode: () => void
+  catalogState: 'loading' | 'ready' | 'error' | 'unconfigured'
+  recoveryLabel?: '继续查询' | '重新下载'
   models: ModelParamProfile[]
   chatModels: ChatModelItem[]
   enhanceModelId: string
@@ -68,7 +81,8 @@ interface Props {
     mentionInsertion?: PendingMentionInsertion,
   ) => Promise<{ ok: boolean; indexNumber?: number }> | void
   onUploadLocalReference: (file: File) => Promise<void>
-  onEnhancePrompt: () => Promise<void>
+  onPasteImages: (files: File[]) => Promise<void>
+  onEnhancePrompt: (preset: PromptEnhancePreset) => Promise<void>
   enhancing: boolean
   previousPrompt?: string
   onUndoEnhance: () => void
@@ -79,8 +93,8 @@ interface Props {
   onSubmit: () => void
 }
 
-function groupModelsByVendor(models: ModelParamProfile[]): Array<[string, ModelParamProfile[]]> {
-  const map = new Map<string, ModelParamProfile[]>()
+function groupModelsByVendor<T extends { id: string }>(models: T[]): Array<[string, T[]]> {
+  const map = new Map<string, T[]>()
   for (const m of models) {
     const vendor = m.id.includes('/') ? m.id.split('/')[0]!.toUpperCase() : 'OTHER'
     const list = map.get(vendor) ?? []
@@ -104,16 +118,77 @@ const IMAGE_ROLES: Array<{ value: CanvasEdgeRole; label: string }> = [
   { value: 'mask', label: '遮罩' },
 ]
 
+const PRESET_TAGS: Record<PromptEnhancePreset, string> = {
+  auto: '', realistic: '写实', ad_poster: '海报', minimal_icon: '图标',
+  figure_chibi: '手办', isometric_diorama: '微缩', knolling: '平铺',
+  naked_3d: '裸眼 3D', plush_clay: '毛绒', surgical_edit: '局部改图', cinematic_video: '运镜',
+}
+
+// Keep the input open when a custom value crosses a preset, or while typing the first digit of 12.
+function DurationControl({ field, value, onChange }: {
+  field: ParamFieldSpec
+  value: unknown
+  onChange: (seconds: number | undefined) => void
+}) {
+  const min = field.min ?? 2
+  const max = field.max ?? 45
+  const current = value == null ? '' : String(value)
+  const [requestedCustom, setRequestedCustom] = useState(false)
+  const custom = requestedCustom ||
+    (current !== '' && !field.options?.some(opt => String(opt.value) === current))
+  const [editing, setEditing] = useState<string>()
+  const bounded = (v: number) => Math.max(min, Math.min(max, Math.round(v)))
+  return (
+    <div className="duration-control">
+      <select className="ghost-select" data-duration-select aria-label="视频时长"
+        title={field.description || field.label}
+        value={custom ? '__custom__' : current}
+        onChange={e => {
+          const raw = e.target.value
+          setRequestedCustom(raw === '__custom__')
+          setEditing(undefined)
+          if (raw === '__custom__') onChange(bounded(Number(current) || min))
+          else onChange(raw === '' ? undefined : Number(raw))
+        }}>
+        <option value="">{field.label}</option>
+        {field.options?.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        <option value="__custom__">自定义</option>
+      </select>
+      {custom && (
+        <input type="number" className="field-input" data-duration-custom
+          min={min} max={max} step={1} aria-label="自定义秒数"
+          placeholder={`${min}–${max}`} title={`自定义秒数（${min}–${max} 秒）`}
+          value={editing ?? current}
+          onChange={e => {
+            const raw = e.target.value
+            setRequestedCustom(true)
+            setEditing(raw)
+            onChange(raw === '' ? undefined : bounded(Number(raw)))
+          }}
+          onBlur={() => setEditing(undefined)}
+        />
+      )}
+      {custom && <span className="duration-unit" aria-hidden="true">秒</span>}
+    </div>
+  )
+}
+
 export function PromptDock({
   collapsed = false,
   compact = false,
   onToggleCollapsed,
   activeNode,
+  targetNode,
+  onFocusTarget,
+  onSpawnEdit,
   connectedRefs,
+  canUpscale,
   standaloneKind,
   onChangeStandaloneKind,
   onDeselectNode,
   models,
+  catalogState,
+  recoveryLabel,
   chatModels,
   enhanceModelId,
   onChangeEnhanceModel,
@@ -131,6 +206,7 @@ export function PromptDock({
   onRemoveEdge,
   onConnectCanvasImage,
   onUploadLocalReference,
+  onPasteImages,
   onEnhancePrompt,
   enhancing,
   previousPrompt,
@@ -141,8 +217,14 @@ export function PromptDock({
   onBlockedDuplicateSubmit,
   onSubmit,
 }: Props) {
-  const [drawerOpen, setDrawerOpen] = useState(false)
-  const [pickerOpen, setPickerOpen] = useState(false)
+  const [preset, setPreset] = useState<PromptEnhancePreset>('auto')
+  const [panel, setPanel] = useState<'params' | 'assets' | 'enhance' | null>(null)
+  const drawerOpen = panel === 'params'
+  const pickerOpen = panel === 'assets'
+  const enhanceOpen = panel === 'enhance'
+  const enhanceRoot = useRef<HTMLDivElement>(null)
+  const enhanceTrigger = useRef<HTMLButtonElement>(null)
+  const enhancePanelId = React.useId()
   const [textareaFocused, setTextareaFocused] = useState(false)
   const [mentionState, setMentionState] = useState<{
     open: boolean
@@ -153,9 +235,49 @@ export function PromptDock({
   } | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const mentionListRef = useRef<HTMLDivElement>(null)
+  const mentionListId = React.useId()
 
   const effectiveKind: 'image' | 'video' = activeNode ? activeNode.kind : standaloneKind
+  const videoPresets: PromptEnhancePreset[] = ['auto', 'cinematic_video', 'realistic', 'isometric_diorama', 'figure_chibi']
+  const availablePresets = effectiveKind === 'video'
+    ? videoPresets : (Object.keys(PRESET_LABELS) as PromptEnhancePreset[]).filter(key => key !== 'cinematic_video')
+  const effectivePreset = availablePresets.includes(preset) ? preset : 'auto'
+  const videoLabels: Partial<Record<PromptEnhancePreset, string>> = {
+    realistic: '写实纪实短片', isometric_diorama: '微缩移轴延时', figure_chibi: '3D 动画短片',
+  }
+  const targetFile = targetNode?.filePaths?.[targetNode.selectedIndex ?? 0] ?? targetNode?.filePath
   const hasWiredImages = connectedRefs.length > 0
+  const nanoBanana = effectiveKind === 'image' && selectedModelId.toLowerCase().includes('nano-banana-3')
+  const isUpscale = nanoBanana && paramValues.task === 'UPSCALE'
+  const addReferenceLabel = effectiveKind === 'video' ? '添加参考素材' : '添加参考图'
+  const presetTag = effectiveKind === 'video' && effectivePreset === 'figure_chibi'
+    ? '动画' : PRESET_TAGS[effectivePreset]
+
+  React.useEffect(() => {
+    if (collapsed) setPanel(null)
+  }, [collapsed])
+  React.useEffect(() => {
+    if (!enhanceOpen) return
+    function dismissOutside(event: Event) {
+      if (!enhanceRoot.current?.contains(event.target as Node)) setPanel(null)
+    }
+    function dismissOnEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.isComposing) return
+      event.preventDefault()
+      event.stopPropagation() // Keep the Harness pane in its current fullscreen state.
+      setPanel(null)
+      enhanceTrigger.current?.focus()
+    }
+    document.addEventListener('pointerdown', dismissOutside, true)
+    document.addEventListener('focusin', dismissOutside)
+    document.addEventListener('keydown', dismissOnEscape)
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside, true)
+      document.removeEventListener('focusin', dismissOutside)
+      document.removeEventListener('keydown', dismissOnEscape)
+    }
+  }, [enhanceOpen])
 
   // Smart model filtering:
   // - Video -> 'video' models
@@ -168,11 +290,11 @@ export function PromptDock({
     () => models.filter(m => m.categories.includes(effectiveCategory)),
     [models, effectiveCategory],
   )
-
-  const selectedModel = useMemo(
-    () => filteredModels.find(m => m.id === selectedModelId) ?? filteredModels[0],
-    [filteredModels, selectedModelId],
-  )
+  const selectedModel = filteredModels.find(m => m.id === selectedModelId)
+  const modelWarning = catalogState === 'loading' ? '正在加载模型…'
+    : catalogState === 'unconfigured' ? '请先配置 LYRouter API Key'
+    : catalogState === 'error' ? '模型加载失败，请刷新'
+    : !selectedModel ? '模型不可用，请重新选择' : ''
 
   const groupedModels = useMemo(() => groupModelsByVendor(filteredModels), [filteredModels])
 
@@ -184,11 +306,19 @@ export function PromptDock({
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return '必须是 JSON 对象 { ... }'
       }
+      if (nanoBanana && parsed.task === 'UPSCALE' && !canUpscale) {
+        return '高清超分需先添加参考图，或移除 JSON 中的 task 参数'
+      }
       return undefined
     } catch {
       return 'JSON 语法错误'
     }
-  }, [rawExtraJson])
+  }, [rawExtraJson, nanoBanana, canUpscale])
+
+  // The keyboard shortcut and the button must enforce the same reference and prompt requirements.
+  const canSubmit = !submitting && (Boolean(recoveryLabel) || (!modelWarning && !isDuplicateRunningSubmit && !extraJsonError &&
+    (isUpscale ? canUpscale : Boolean(prompt.trim()) ||
+      (selectedModelId.toLowerCase().includes('wan3.0') && hasWiredImages))))
 
   const activePersonalizedCount = useMemo(() => {
     const advKeys = new Set((selectedModel?.advancedFields ?? []).map(f => f.key))
@@ -261,6 +391,14 @@ export function PromptDock({
     )
   }, [connectedRefs, connectedSourceIds, mentionState?.query, selectableAssets])
 
+  const mentionIndex = Math.min(mentionState?.activeIndex ?? 0, mentionCandidates.length - 1)
+  const activeMention = mentionState?.open ? mentionCandidates[mentionIndex] : undefined
+  React.useLayoutEffect(() => {
+    const list = mentionListRef.current
+    if (!list) return
+    revealMention(list, mentionIndex)
+  }, [mentionIndex, activeMention?.key, mentionState?.query, collapsed])
+
   const mentionedEdgeIds = useMemo(() => {
     const set = new Set<string>()
     if (!prompt.trim() || connectedRefs.length === 0) return set
@@ -328,11 +466,11 @@ export function PromptDock({
                   ? '编辑视频节点'
                   : '编辑图片节点'
                 : effectiveKind === 'video'
-                  ? '独立生视频'
-                  : '独立生图'}
+                  ? '生视频'
+                  : '生图'}
             </span>
             <span className="dock-collapsed-preview">
-              {prompt.trim() || '点击展开底部创作台，输入提示词或调整参数...'}
+              {prompt.trim() || (isUpscale ? '高清超分' : '展开创作台，输入提示词或调整参数')}
             </span>
           </div>
           <button
@@ -361,105 +499,54 @@ export function PromptDock({
         onChange={e => {
           const file = e.target.files?.[0]
           if (file) {
-            setPickerOpen(false)
+            setPanel(null)
             void onUploadLocalReference(file)
           }
         }}
       />
 
       {pickerOpen && (
-        <div className="advanced-drawer" style={{ padding: 12 }}>
-          <div className="drawer-header" style={{ marginBottom: 8 }}>
-            <span style={{ fontWeight: 600, fontSize: 12.5 }}>
-              {effectiveKind === 'video'
-                ? '添加参考图片或参考视频并自动连线（也可直接按住卡片右侧 (+) 拖线连入）'
-                : '添加参考素材并自动连线（也可直接在画布按住图片右侧 (+) 拖线连入）'}
-            </span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                className="mini-btn"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Upload size={11} /> {effectiveKind === 'video' ? '上传图片 / 视频' : '上传本地图片'}
+        <div className="advanced-drawer asset-picker">
+          <div className="drawer-header">
+            <strong>{effectiveKind === 'video' ? '选择参考素材（图片 / 视频）' : '选择画布参考图'}</strong>
+            <div>
+              <button type="button" className="mini-btn" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={12} /> {effectiveKind === 'video' ? '上传本地素材' : '上传本地图片'}
               </button>
-              <button type="button" className="mini-btn" onClick={() => setPickerOpen(false)}>
-                <X size={11} />
+              <button type="button" className="mini-btn" aria-label="关闭素材选择" onClick={() => setPanel(null)}>
+                <X size={12} />
               </button>
             </div>
           </div>
 
           {selectableAssets.length > 0 ? (
-            <div style={{ display: 'flex', gap: 8, overflowX: 'auto', paddingBottom: 4 }}>
-              {selectableAssets.map(asset => (
-                <button
-                  key={asset.id}
-                  type="button"
-                  onClick={() => {
-                    onConnectCanvasImage(asset)
-                    setPickerOpen(false)
-                  }}
-                  style={{
-                    flex: 'none',
-                    width: 92,
-                    padding: 4,
-                    borderRadius: 10,
-                    border: '1px solid rgba(255,255,255,0.12)',
-                    background: 'rgba(255,255,255,0.04)',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    color: '#e2e8f0',
-                  }}
-                >
-                  {asset.kind === 'video' ? (
-                    <div
-                      style={{
-                        width: '100%',
-                        height: 68,
-                        borderRadius: 6,
-                        background: 'rgba(168,85,247,0.18)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 4,
-                        color: '#d8b4fe',
-                        fontSize: 10.5,
-                      }}
-                    >
-                      <Film size={18} />
-                      <span>参考视频</span>
-                    </div>
-                  ) : (
-                    <img
-                      src={mediaFileUrl(asset.filePath)}
-                      alt={asset.prompt}
-                      style={{
-                        width: '100%',
-                        height: 68,
-                        objectFit: 'cover',
-                        borderRadius: 6,
-                        display: 'block',
-                      }}
-                    />
-                  )}
-                  <div
-                    style={{
-                      fontSize: 10.5,
-                      marginTop: 4,
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {asset.prompt || asset.relativePath?.split('/').pop()}
-                  </div>
-                </button>
-              ))}
-            </div>
+            <AssetStrip>
+              {selectableAssets.map(asset => {
+                const assetFile = asset.filePaths?.[asset.selectedIndex ?? 0] ?? asset.filePath
+                const name = asset.prompt || assetFile?.split('/').pop() || '画布素材'
+                return (
+                  <button key={asset.id} className="asset-tile" type="button" title={name}
+                    onClick={() => {
+                      void onConnectCanvasImage(asset)
+                      setPanel(null)
+                    }}>
+                    {asset.kind === 'video' ? (
+                      <span className="asset-video">
+                        <video src={mediaFileUrl(assetFile)} preload="metadata" muted playsInline
+                          draggable={false} aria-hidden="true" />
+                        <Film size={14} aria-label="视频" />
+                      </span>
+                    ) : (
+                      <img src={mediaFileUrl(assetFile)} alt="" draggable={false} />
+                    )}
+                    <span className="asset-caption">{name}</span>
+                  </button>
+                )
+              })}
+            </AssetStrip>
           ) : (
             <div style={{ fontSize: 12, color: '#939eb4' }}>
-              画布上暂无其他可用素材，请点击右上角上传或先单独生成一个节点。
+              暂无可用素材，可上传本地文件。
             </div>
           )}
         </div>
@@ -473,7 +560,7 @@ export function PromptDock({
           rawExtraJson={rawExtraJson}
           onChangeRawExtraJson={onChangeRawExtraJson}
           extraJsonError={extraJsonError}
-          onClose={() => setDrawerOpen(false)}
+          onClose={() => setPanel(null)}
         />
       )}
 
@@ -489,36 +576,56 @@ export function PromptDock({
               <>
                 <Loader2 size={13} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
                 <span>
-                  当前卡片正在生成中，无需重复提交（如需并行新建对比卡，可修改提示词/切换模型，或点右上角「独立新建」）
+                  生成中，请勿重复提交。修改提示词或模型后可并行生成。
                 </span>
               </>
             ) : (
               <>
                 <Sparkles size={13} style={{ flexShrink: 0 }} />
-                <span>原卡片仍在生成中；你已修改提示词或参数，点击 (↑) 将保留原卡并在旁并行新建对比卡</span>
+                <span>原卡仍在生成，点击「并行生成」可新建对比卡。</span>
               </>
             )}
           </div>
         )}
 
-        {/* Top Row: Numbered Reference Thumbnails ① ② + [+] OR Standalone Mode Switcher */}
+        {/* Keep the current target visually separate from its inputs. */}
         <div className="dock-top-row">
           <div className="ref-thumbs-list">
+            {targetNode && (
+              <div className="dock-target-group">
+                <button type="button" className="dock-target-thumb" title={`定位当前目标卡片（${targetNode.status === 'draft' ? '待生成' : targetNode.status === 'running' || targetNode.status === 'pending' ? '生成中' : targetNode.status === 'failed' ? '失败' : '已完成'}）`} onClick={() => onFocusTarget(targetNode.id)}>
+                  {targetNode.status === 'completed' && targetNode.kind === 'image' && targetFile
+                    ? <img src={mediaFileUrl(targetFile)} alt="当前目标" />
+                    : targetNode.status === 'running' || targetNode.status === 'pending' ? <Loader2 size={16} />
+                    : targetNode.status === 'failed' ? <X size={16} />
+                    : targetNode.kind === 'video' ? <Film size={16} /> : <ImageIcon size={16} />}
+                  <LocateFixed className="dock-target-marker" size={13} aria-hidden="true" />
+                </button>
+                {targetNode.status === 'completed' && targetNode.kind === 'image' && targetFile && (
+                  <button type="button" className="mini-btn dock-spawn-edit" data-dock-spawn-edit onClick={onSpawnEdit}>
+                    <WandSparkles size={12} /> 垫此图改
+                  </button>
+                )}
+                <span className="dock-top-divider" aria-hidden="true" />
+              </div>
+            )}
             {!activeNode && (
               <div className="mode-tabs">
                 <button
                   type="button"
                   className={`mode-tab ${standaloneKind === 'image' ? 'active' : ''}`}
+                  aria-pressed={standaloneKind === 'image'}
                   onClick={() => onChangeStandaloneKind('image')}
                 >
-                  <ImageIcon size={13} /> 独立生图
+                  <ImageIcon size={13} /> 生图
                 </button>
                 <button
                   type="button"
                   className={`mode-tab ${standaloneKind === 'video' ? 'active' : ''}`}
+                  aria-pressed={standaloneKind === 'video'}
                   onClick={() => onChangeStandaloneKind('video')}
                 >
-                  <Film size={13} /> 独立生视频
+                  <Film size={13} /> 生视频
                 </button>
               </div>
             )}
@@ -597,50 +704,28 @@ export function PromptDock({
 
             <button
               type="button"
-              className="ref-plus-tile"
-              title="连接参考图（从画布选择或上传本地图片）"
-              onClick={() => setPickerOpen(v => !v)}
+              className={`ref-plus-tile${hasWiredImages ? '' : ' with-label'}`}
+              aria-expanded={pickerOpen}
+              aria-label={hasWiredImages ? '继续添加参考素材' : addReferenceLabel}
+              title={hasWiredImages ? '继续添加参考素材' :
+                `从画布选择${effectiveKind === 'video' ? '图片或视频' : '图片'}，或上传本地文件。也可按 Cmd/Ctrl+V 粘贴图片`}
+              onClick={() => setPanel(pickerOpen ? null : 'assets')}
             >
-              <Plus size={16} />
+              <Plus size={15} />
+              {!hasWiredImages && addReferenceLabel}
             </button>
-
-            {(!compact || hasWiredImages) && (
-              <span style={{ fontSize: 11.5, color: '#8b95ab' }}>
-                {activeNode
-                  ? hasWiredImages
-                    ? `已连线 ${connectedRefs.length} 个参考素材`
-                    : activeNode.kind === 'video'
-                      ? '文生视频节点（可从图片右侧拉线连入首帧）'
-                      : '独立文生图节点（拉线连入图片即切换改图）'
-                  : '单独新建（点击 + 或从图片右侧 (+) 拉线引用参考图）'}
-              </span>
-            )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="mini-btn"
-              title="模型个性化参数与自定义 JSON"
-              style={
-                drawerOpen || activePersonalizedCount > 0
-                  ? { borderColor: '#818cf8', background: 'rgba(99,102,241,0.18)', color: '#fff' }
-                  : undefined
-              }
-              onClick={() => setDrawerOpen(v => !v)}
-            >
-              <MoreHorizontal size={14} />
-              {activePersonalizedCount > 0 ? `(${activePersonalizedCount})` : ''}
-            </button>
-
-            {activeNode && (
+          <div className="dock-panel-controls">
+            {targetNode && (
               <button
                 type="button"
                 className="mini-btn"
-                title="取消选中当前节点，回到纯粹的独立新建模式"
+                title="退出当前卡片编辑，回到新建模式"
+                aria-label="退出选中"
                 onClick={onDeselectNode}
               >
-                <X size={13} /> {!compact && '独立新建'}
+                <X size={13} /> {!compact && '退出选中'}
               </button>
             )}
 
@@ -672,12 +757,16 @@ export function PromptDock({
                   <X size={10} />
                 </button>
               </div>
-              <div className="mention-list">
+              <div className="mention-list" id={mentionListId} role="listbox" aria-label="引用参考素材" ref={mentionListRef}>
                 {mentionCandidates.map((cand, idx) => (
                   <button
                     key={cand.key}
                     type="button"
-                    className={`mention-item ${idx === mentionState.activeIndex ? 'active' : ''}`}
+                    id={`${mentionListId}-${idx}`}
+                    role="option"
+                    aria-selected={idx === mentionIndex}
+                    tabIndex={-1}
+                    className={`mention-item ${idx === mentionIndex ? 'active' : ''}`}
                     onClick={() =>
                       insertMentionToken(
                         cand.token,
@@ -714,24 +803,35 @@ export function PromptDock({
 
           <textarea
             ref={textareaRef}
-            className={`prompt-textarea ${compact && !textareaFocused && !prompt.trim() ? 'compact-idle' : ''}`}
+            aria-controls={activeMention ? mentionListId : undefined}
+            aria-activedescendant={activeMention ? `${mentionListId}-${mentionIndex}` : undefined}
+            className={`prompt-textarea dock-textarea ${compact && !textareaFocused && !prompt.trim() ? 'compact-idle' : ''}`}
+            onPaste={e => {
+              const files = clipboardImageFiles(e.clipboardData)
+              if (!files.length) return
+              e.preventDefault()
+              e.stopPropagation()
+              void onPasteImages(files)
+            }}
             onFocus={() => setTextareaFocused(true)}
             onBlur={() => {
               setTextareaFocused(false)
-              setTimeout(() => setMentionState(null), 160)
+              setTimeout(() => {
+                if (document.activeElement !== textareaRef.current) setMentionState(null)
+              }, 160)
             }}
             placeholder={
-              effectiveKind === 'video'
-                ? hasWiredImages
-                  ? connectedRefs.length >= 2
-                    ? '输入 @ 可直接选小图指代（如“从 @图1 平滑过渡到 @图2”，或留空点「✨ AI 看图写词」）...'
-                    : '描述镜头运动与画面动态（输入 @ 可引用小图，或留空直接点右下角「✨ AI 看图写词」）...'
-                  : '描述视频画面、运镜与光影动态（输入 @ 可直接引用画布素材，或点「✨ AI 润色」）...'
-                : hasWiredImages
-                  ? connectedRefs.length >= 2
-                    ? '输入 @ 可选小图清晰指代（如“把 @图1 的角色放到 @图2 的背景中，保持光影融合”）...'
-                    : '描述对连线参考图的修改要求（输入 @ 可选小图指代，或点「✨ AI 看图写词」）...'
-                  : '输入想单独生成的画面描述（输入 @ 可直接引用画布图片，点「✨ AI 润色」自动扩写细节）...'
+              isUpscale
+                ? '高清超分无需填写提示词，点击右下角放大…'
+                : effectiveKind === 'video'
+                  ? hasWiredImages
+                    ? '描述画面动态与运镜过渡（留空可点「✨ 看图写词」）…'
+                    : '描述主体动作、运镜与光影，输入 @ 引用素材…'
+                  : connectedRefs.length >= 2
+                    ? '描述多图融合要求（可用 @图1 @图2 指代不同素材）…'
+                    : hasWiredImages
+                      ? '描述修改要求（如换背景、改风格、局部调整）…'
+                      : '描述画面内容，输入 @ 引用素材，支持直接粘贴图片…'
             }
             value={prompt}
             onChange={e => {
@@ -755,45 +855,33 @@ export function PromptDock({
               }
             }}
             onKeyDown={e => {
-              if (mentionState?.open && mentionCandidates.length > 0) {
-                if (e.key === 'ArrowDown') {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+              if (mentionState?.open && activeMention) {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                   e.preventDefault()
-                  setMentionState(prev =>
-                    prev
-                      ? { ...prev, activeIndex: (prev.activeIndex + 1) % mentionCandidates.length }
-                      : null,
-                  )
-                  return
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  setMentionState(prev =>
-                    prev
-                      ? {
-                          ...prev,
-                          activeIndex:
-                            (prev.activeIndex - 1 + mentionCandidates.length) %
-                            mentionCandidates.length,
-                        }
-                      : null,
-                  )
+                  e.stopPropagation()
+                  const step = e.key === 'ArrowDown' ? 1 : -1
+                  const count = mentionCandidates.length
+                  setMentionState(prev => {
+                    if (!prev) return null
+                    const current = Math.min(prev.activeIndex, count - 1)
+                    return { ...prev, activeIndex: (current + step + count) % count }
+                  })
                   return
                 }
                 if (e.key === 'Enter' || e.key === 'Tab') {
                   e.preventDefault()
-                  const picked =
-                    mentionCandidates[mentionState.activeIndex] ?? mentionCandidates[0]
-                  if (picked) {
-                    insertMentionToken(
-                      picked.token,
-                      { start: mentionState.atStart, end: mentionState.cursorEnd },
-                      picked.isWired ? undefined : picked.sourceNode,
-                    )
-                  }
+                  e.stopPropagation()
+                  insertMentionToken(
+                    activeMention.token,
+                    { start: mentionState.atStart, end: mentionState.cursorEnd },
+                    activeMention.isWired ? undefined : activeMention.sourceNode,
+                  )
                   return
                 }
                 if (e.key === 'Escape') {
                   e.preventDefault()
+                  e.stopPropagation()
                   setMentionState(null)
                   return
                 }
@@ -805,7 +893,7 @@ export function PromptDock({
                   onBlockedDuplicateSubmit?.()
                   return
                 }
-                if (!extraJsonError && prompt.trim()) onSubmit()
+                if (canSubmit) onSubmit()
               }
             }}
           />
@@ -818,78 +906,85 @@ export function PromptDock({
                 title="还原为润色前你输入的原始词"
                 onClick={onUndoEnhance}
               >
-                <RotateCcw size={11} /> 还原原词
+                <RotateCcw size={11} /> 还原
               </button>
             )}
 
-            {chatModels.length > 0 && (
-              <select
-                className="ghost-select"
-                style={{
-                  height: 26,
-                  fontSize: 11.5,
-                  maxWidth: 195,
-                  color: '#a5b4fc',
-                  border: '1px solid rgba(255,255,255,0.08)',
+            <div className="enhance-split-pill" ref={enhanceRoot}>
+              <button
+                type="button"
+                className="enhance-pill"
+                data-tour="enhance"
+                disabled={enhancing || isUpscale}
+                title={isUpscale ? '高清超分无需润色提示词' : '根据提示词和参考素材润色创作描述'}
+                onClick={() => {
+                  setPanel(null)
+                  void onEnhancePrompt(effectivePreset)
                 }}
-                value={enhanceModelId}
-                onChange={e => onChangeEnhanceModel(e.target.value)}
-                title="指定用于「✨ AI 提示词润色」的多模态看图大模型（已自动过滤仅保留支持看图的模型）"
               >
-                <option value="">👁️ 润色模型: 自动</option>
-                {Array.from(
-                  chatModels.reduce((map, cm) => {
-                    const vendor = cm.id.includes('/')
-                      ? cm.id.split('/')[0]!.toUpperCase()
-                      : 'OTHER'
-                    const arr = map.get(vendor) ?? []
-                    arr.push(cm)
-                    map.set(vendor, arr)
-                    return map
-                  }, new Map<string, ChatModelItem[]>()),
-                ).map(([vendor, list]) => (
-                  <optgroup key={vendor} label={vendor}>
-                    {list.map(cm => (
-                      <option key={cm.id} value={cm.id}>
-                        {cm.displayName}
-                      </option>
+                {enhancing ? <Loader2 size={13} className="enhance-spinner" /> : <Sparkles size={13} />}
+                {enhancing ? '润色中…' : !isUpscale && !prompt.trim() && hasWiredImages ? '看图写词' : 'AI 润色'}
+                {!enhancing && !isUpscale && presetTag && ` · ${presetTag}`}
+              </button>
+              <button
+                ref={enhanceTrigger}
+                type="button"
+                className="enhance-config-trigger"
+                data-enhance-config-trigger
+                aria-expanded={enhanceOpen}
+                aria-controls={enhanceOpen ? enhancePanelId : undefined}
+                aria-label="润色设置"
+                title="选择润色方向和润色模型"
+                disabled={enhancing || isUpscale}
+                onClick={() => setPanel(enhanceOpen ? null : 'enhance')}
+              >
+                <ChevronDown size={13} />
+              </button>
+              {enhanceOpen && (
+                <div className="enhance-popover" id={enhancePanelId} role="group" aria-label="润色设置">
+                  <div className="enhance-heading">润色方向</div>
+                  <div className="enhance-presets">
+                    {availablePresets.map(key => (
+                      <button type="button" key={key} data-enhance-preset={key}
+                        aria-pressed={effectivePreset === key}
+                        onClick={() => {
+                          setPreset(key)
+                          setPanel(null)
+                          enhanceTrigger.current?.focus()
+                        }}>
+                        {effectiveKind === 'video' ? videoLabels[key] ?? PRESET_LABELS[key] : PRESET_LABELS[key]}
+                      </button>
                     ))}
-                  </optgroup>
-                ))}
-              </select>
-            )}
-
-            <button
-              type="button"
-              className="enhance-pill"
-              data-tour="enhance"
-              disabled={enhancing}
-              title="调用选定的 LYRouter 文本/视觉大模型丰富构图、光影与镜头细节（若已连入参考图会自动看图润色）"
-              onClick={() => void onEnhancePrompt()}
-            >
-              {enhancing ? (
-                <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Sparkles size={12} />
+                  </div>
+                  <label className="enhance-model-row">
+                    润色模型
+                    <select className="ghost-select enhance-select" aria-label="润色模型" value={enhanceModelId}
+                      onChange={e => onChangeEnhanceModel(e.target.value)}>
+                      <option value="">自动推荐</option>
+                      {groupModelsByVendor(chatModels).map(([vendor, list]) => (
+                        <optgroup key={vendor} label={vendor}>
+                          {list.map(cm => (
+                            <option key={cm.id} value={cm.id}>{cm.displayName}</option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </label>
+                </div>
               )}
-              {enhancing
-                ? 'AI 润色中...'
-                : !prompt.trim() && hasWiredImages
-                  ? 'AI 看图写词'
-                  : 'AI 提示词润色'}
-            </button>
+            </div>
           </div>
         </div>
 
-        {/* Bottom Row: Screenshot-2 Borderless Minimal Selects + Visual Ratio Box + White Circular (↑) Button */}
         <div className="dock-controls-row">
           <div className="dock-pills-left">
             <select
               className="ghost-select"
-              value={selectedModel?.id ?? ''}
+              value={selectedModelId}
               onChange={e => onChangeModel(e.target.value)}
               title="选择 LYRouter 模型"
             >
+              {!selectedModel && <option disabled value={selectedModelId}>{modelWarning}（{selectedModelId}）</option>}
               {groupedModels.map(([vendor, list]) => (
                 <optgroup key={vendor} label={vendor}>
                   {list.map(m => (
@@ -918,6 +1013,7 @@ export function PromptDock({
                 return (
                   <div
                     key={field.key}
+                    className="dock-toggle"
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
@@ -981,80 +1077,48 @@ export function PromptDock({
                 )
               }
 
-              const presetValues = new Set((field.options ?? []).map(o => String(o.value)))
-              const isCustomNumeric =
-                field.allowCustom &&
-                val !== undefined &&
-                val !== '' &&
-                !presetValues.has(String(val))
+              if (field.allowCustom) {
+                return (
+                  <DurationControl key={`${activeNode?.id ?? 'new'}:${selectedModelId}:${field.key}`}
+                    field={field} value={val} onChange={v => onChangeParam(field.key, v)} />
+                )
+              }
 
+              const isTask = field.key === 'task'
               return (
-                <div key={field.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  <select
-                    className="ghost-select"
-                    style={{ maxWidth: 145 }}
-                    title={field.description || field.label}
-                    value={val === undefined ? '' : isCustomNumeric ? '__custom__' : String(val)}
-                    onChange={e => {
-                      const raw = e.target.value
-                      if (raw === '') {
-                        onChangeParam(field.key, undefined)
-                      } else if (raw === '__custom__') {
-                        onChangeParam(field.key, field.min ?? 5)
-                      } else if (
-                        field.key === 'seconds' ||
-                        field.key === 'duration' ||
-                        field.key === 'n'
-                      ) {
-                        onChangeParam(field.key, Number(raw))
-                      } else {
-                        onChangeParam(field.key, raw)
-                      }
-                    }}
-                  >
-                    <option value="">{field.label}</option>
-                    {(field.options ?? []).map(opt => (
-                      <option key={String(opt.value)} value={String(opt.value)}>
-                        {opt.label}
+                <select key={field.key} className="ghost-select dock-option"
+                  data-task-select={isTask || undefined}
+                  aria-label={isTask ? '任务模式' : field.label}
+                  title={field.description || field.label}
+                  value={val === undefined ? '' : String(val)}
+                  onChange={e => {
+                    const raw = e.target.value
+                    const numeric = ['seconds', 'duration', 'n'].includes(field.key)
+                    onChangeParam(field.key, raw === '' ? undefined : numeric ? Number(raw) : raw)
+                  }}>
+                  <option value="">{field.label}</option>
+                  {field.options?.map(opt => {
+                    const needsImage = isTask && opt.value === 'UPSCALE' && !canUpscale
+                    return (
+                      <option key={opt.value} value={opt.value} disabled={needsImage}>
+                        {needsImage ? '高清超分（需先加参考图）' : opt.label}
                       </option>
-                    ))}
-                    {field.allowCustom && (
-                      <option value="__custom__">
-                        自定义 ({field.min ?? 2}~{field.max ?? 45}秒)
-                      </option>
-                    )}
-                  </select>
-
-                  {field.allowCustom && (
-                    <input
-                      type="number"
-                      className="field-input"
-                      style={{ width: 58, height: 26, padding: '2px 5px', fontSize: 11.5 }}
-                      min={field.min ?? 2}
-                      max={field.max ?? 45}
-                      placeholder={`${field.min ?? 2}-${field.max ?? 45}s`}
-                      title={field.description || `自定义秒数 (${field.min ?? 2}~${field.max ?? 45}s)`}
-                      value={typeof val === 'number' && val > 0 ? String(val) : ''}
-                      onChange={e => {
-                        const raw = e.target.value.trim()
-                        if (raw === '') {
-                          onChangeParam(field.key, undefined)
-                          return
-                        }
-                        const num = Math.round(Number(raw))
-                        if (Number.isFinite(num)) {
-                          const clamped = Math.min(
-                            Math.max(num, field.min ?? 1),
-                            field.max ?? 60,
-                          )
-                          onChangeParam(field.key, clamped)
-                        }
-                      }}
-                    />
-                  )}
-                </div>
+                    )
+                  })}
+                </select>
               )
             })}
+
+            <button type="button" className="mini-btn dock-params" data-advanced-params
+              title="模型个性化参数与自定义 JSON"
+              aria-label={activePersonalizedCount ? `参数（${activePersonalizedCount}）` : '参数'}
+              aria-expanded={drawerOpen}
+              data-active={activePersonalizedCount > 0 || drawerOpen}
+              onClick={() => setPanel(drawerOpen ? null : 'params')}>
+              <SlidersHorizontal size={13} />
+              {!compact && '参数'}
+              {activePersonalizedCount > 0 && <span className="dock-param-count">{compact ? activePersonalizedCount : `(${activePersonalizedCount})`}</span>}
+            </button>
           </div>
 
           {(() => {
@@ -1063,49 +1127,44 @@ export function PromptDock({
               (activeNode?.status === 'pending' || activeNode?.status === 'running') &&
               !isDuplicateRunningSubmit
             const showJustSubmitted = justSubmitted && !isForkReady && !submitting
-            const showRunningLocked = !showJustSubmitted && (submitting || isDuplicateRunningSubmit)
+            const showRunningLocked = submitting || isDuplicateRunningSubmit
+            const label = showRunningLocked ? '生成中' : recoveryLabel ? recoveryLabel : isForkReady ? '并行生成' : activeNode?.status === 'completed' ? '重做新版' : activeNode?.status === 'failed' ? '重新生成' : activeNode?.status === 'draft' ? '开始生成' : '生成'
             return (
               <button
                 type="button"
-                className={`circle-submit-btn ${showJustSubmitted ? 'just-submitted' : ''} ${
-                  showRunningLocked ? 'running-locked' : ''
+                className={`circle-submit-btn dock-submit-btn ${showJustSubmitted ? 'just-submitted' : ''} ${
+                  showRunningLocked ? 'running-locked is-running-locked' : isForkReady ? 'is-fork-ready' : ''
                 }`}
-                disabled={
-                  submitting ||
-                  Boolean(extraJsonError) ||
-                  (!prompt.trim() &&
-                    !(selectedModel?.id.toLowerCase().includes('nano-banana-3') && paramValues.task === 'UPSCALE') &&
-                    !(selectedModel?.id.toLowerCase().includes('wan3.0') && hasWiredImages))
-                }
+                disabled={!canSubmit}
                 title={
+                  (recoveryLabel && '使用原任务号查询或下载，不会重新生成') || modelWarning ||
+                  extraJsonError || (isUpscale && !canUpscale ? '高清超分需要参考图' :
                   submitting
                     ? '正在提交请求，请稍候…'
                     : isDuplicateRunningSubmit
                       ? '当前卡片正在生成中，已锁定防重复提交（修改提示词或切换模型后可并行新建对比卡）'
                       : isForkReady
                         ? '保留正在生成的原卡片，并在旁并行新建对比卡 (Cmd/Ctrl + Enter)'
-                        : activeNode
+                        : activeNode?.status === 'completed'
+                          ? '将保留当前原卡并在旁边新建分支卡片生成'
+                          : activeNode?.kind === 'video' && activeNode.status === 'failed'
+                          ? '重新生成将创建新视频任务，可能再次计费'
+                          : activeNode
                           ? '使用当前连线与参数生成该节点 (Cmd/Ctrl + Enter)'
-                          : '在画布新建并立即生成 (Cmd/Ctrl + Enter)'
+                          : '在画布新建并立即生成 (Cmd/Ctrl + Enter)')
                 }
-                onClick={() => {
-                  if (submitting) return
-                  if (isDuplicateRunningSubmit) {
-                    onBlockedDuplicateSubmit?.()
-                    return
-                  }
-                  onSubmit()
-                }}
+                onClick={onSubmit}
               >
-                {submitting ? (
+                {showRunningLocked ? (
                   <Loader2 size={17} style={{ animation: 'spin 1s linear infinite' }} />
                 ) : showJustSubmitted ? (
                   <Check size={18} strokeWidth={2.8} />
-                ) : isDuplicateRunningSubmit ? (
-                  <Loader2 size={17} style={{ animation: 'spin 1.2s linear infinite' }} />
+                ) : activeNode?.status === 'failed' ? (
+                  <RotateCcw size={16} />
                 ) : (
                   <ArrowUp size={18} strokeWidth={2.5} />
                 )}
+                <span>{label}</span>
               </button>
             )
           })()}

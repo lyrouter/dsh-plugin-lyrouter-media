@@ -1,9 +1,14 @@
+import { buildEnhancementInstruction, parseEnhancedPromptResponse, PRESET_LABELS, resolvePromptEnhancePreset, type PromptEnhanceContext } from './prompt-enhance.js'
+export { parseEnhancedPromptResponse, PRESET_LABELS, resolvePromptEnhancePreset } from './prompt-enhance.js'
+export type { PromptEnhancePreset } from './prompt-enhance.js'
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { assertLyRouterAuthorizedUrl, type ResolvedLyRouterEndpoint } from './auth.js'
 import type { LyRouterMediaConfig } from './config.js'
 import {
   buildMergedPayload,
+  applyWatermark,
   normalizeLegacyGemini21x9Size,
   resolveDimensionApiPatch,
   resolveModelDimensionConfig,
@@ -41,19 +46,19 @@ export type LyRouterClientSource = 'canvas' | 'agent'
 
 export interface LyRouterClientOptions {
   clientSource?: LyRouterClientSource
+  beforeSubmit?: () => Promise<void>
 }
 
 function readPluginVersion(): string {
-  try {
-    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8')
-    const parsed = JSON.parse(raw) as { version?: string }
-    if (typeof parsed.version === 'string' && parsed.version.trim()) {
-      return parsed.version.trim()
+  for (const relativePath of ['../package.json', './plugin-version.json']) {
+    try {
+      const parsed = JSON.parse(readFileSync(new URL(relativePath, import.meta.url), 'utf8')) as { version?: string }
+      if (typeof parsed.version === 'string' && /^\d+\.\d+\.\d+$/.test(parsed.version)) return parsed.version
+    } catch {
+      // The build metadata is available if the package manifest cannot be resolved.
     }
-  } catch {
-    // Fallback when package.json cannot be resolved
   }
-  return '0.2.1'
+  return 'unknown'
 }
 
 export const LYROUTER_PLUGIN_VERSION = readPluginVersion()
@@ -165,12 +170,50 @@ export interface VideoTaskState {
   raw: Record<string, unknown>
 }
 
+export function isVideoTerminalFailure(status: string): boolean {
+  return ['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(status.toLowerCase())
+}
+
+export function videoTaskStage(status: string): 'queued' | 'rendering' | 'downloading' {
+  const normalized = status.toLowerCase()
+  if (['completed', 'succeeded', 'success'].includes(normalized)) return 'downloading'
+  if (['queued', 'pending', 'submitted'].includes(normalized)) return 'queued'
+  return 'rendering'
+}
+
+export function videoTaskProgress(state: VideoTaskState) {
+  return {
+    taskStage: videoTaskStage(state.status),
+    progress: typeof state.progress === 'number' && state.progress > 0 && state.progress < 100
+      ? state.progress : undefined,
+  }
+}
+
 interface CachedModelsEntry {
   expiresAt: number
   models: LyRouterModelItem[]
 }
 
+// Only validate named tiers for model families with a known dimension contract.
+// Pixel dimensions and future models retain their own API-specific semantics.
+function checkResolutionTier(model: string, payload: Record<string, unknown>, config: ModelParamProfile['dimensionConfig']) {
+  if (!/seedream|gemini.*(?:banana|image)|gpt-image|minimax-h3|qwen-image|seedance|happywan|wan3\.0|wan-3|magi-2/i.test(model)) return
+  const keys = config.mode === 'aspect-ratio-and-area' ? ['size', 'area'] : ['size']
+  for (const key of keys) {
+    const value = payload[key]
+    if (typeof value !== 'string' || !/^\d+(?:\.\d+)?[kp]$/i.test(value.trim())) continue
+    if (!config.tiers.some(tier => tier.value.toUpperCase() === value.trim().toUpperCase())) {
+      throw new ReferenceContractError('当前模型不支持所选分辨率档位，请重新选择画幅与分辨率。')
+    }
+  }
+}
+
+let catalogGeneration = 0
 const MODELS_CACHE = new Map<string, CachedModelsEntry>()
+export function invalidateModelCatalog() {
+  catalogGeneration++
+  MODELS_CACHE.clear()
+}
 const MODELS_CACHE_TTL_MS = 5 * 60 * 1_000
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
@@ -336,6 +379,12 @@ function videoExtrasForMerge(
   return rest
 }
 
+function assertImageGroupTransport(images: string[]): void {
+  const allInline = images.every(image => /^data:image\//i.test(image))
+  const allHttps = images.every(image => /^https:\/\//i.test(image))
+  if (!allInline && !allHttps) throw new ReferenceContractError('参考图必须整组内联或整组 HTTPS。')
+}
+
 export class VideoTaskTerminalError extends Error {
   readonly code = 'VIDEO_TASK_TERMINAL_FAILED' as const
   readonly taskId: string
@@ -352,6 +401,7 @@ export class VideoTaskTerminalError extends Error {
 }
 
 export class LyRouterClient {
+  private readonly beforeSubmit?: () => Promise<void>
   private readonly clientSource: LyRouterClientSource
 
   constructor(
@@ -359,6 +409,7 @@ export class LyRouterClient {
     private readonly config: LyRouterMediaConfig,
     options?: LyRouterClientOptions,
   ) {
+    this.beforeSubmit = options?.beforeSubmit
     this.clientSource = options?.clientSource ?? 'canvas'
   }
 
@@ -382,7 +433,9 @@ export class LyRouterClient {
   }
 
   private async fetchAllModels(signal?: AbortSignal): Promise<LyRouterModelItem[]> {
-    const cached = MODELS_CACHE.get(this.endpoint.baseUrl)
+    const cacheKey = this.endpoint.baseUrl + ':' + createHash('sha256').update(this.endpoint.apiKey).digest('hex')
+    const generation = catalogGeneration
+    const cached = MODELS_CACHE.get(cacheKey)
     if (cached && cached.expiresAt > Date.now()) {
       return cached.models
     }
@@ -395,7 +448,11 @@ export class LyRouterClient {
     }
     const body = (await res.json()) as { data?: LyRouterModelItem[] }
     const allModels = Array.isArray(body.data) ? body.data : []
-    MODELS_CACHE.set(this.endpoint.baseUrl, {
+    if (generation !== catalogGeneration) return allModels
+    for (const [key, entry] of MODELS_CACHE) {
+      if (entry.expiresAt <= Date.now()) MODELS_CACHE.delete(key)
+    }
+    MODELS_CACHE.set(cacheKey, {
       expiresAt: Date.now() + MODELS_CACHE_TTL_MS,
       models: allModels,
     })
@@ -430,9 +487,9 @@ export class LyRouterClient {
         kind?: 'image' | 'video-frame'
       }>
       preferredModel?: string
-    },
+    } & PromptEnhanceContext,
     signal?: AbortSignal,
-  ): Promise<{ enhancedPrompt: string; modelUsed: string; usedVision: boolean }> {
+  ): Promise<{ enhancedPrompt: string; modelUsed: string; usedVision: boolean; intentLabel?: string }> {
     const chatModels = await this.listChatModels(signal).catch(() => [] as LyRouterModelItem[])
     const priorityIds = [
       options.preferredModel,
@@ -460,35 +517,6 @@ export class LyRouterClient {
       chosenModelObj ? (chosenModelObj.input_modalities ?? []).includes('image') : true,
     )
 
-    const systemInstruction =
-      options.mode === 'video'
-        ? [
-            '你是一位顶级的 AI 影视分镜导演与视频提示词专家。',
-            '任务：将用户的简短想法（或结合所给的多张首帧/尾帧/主体参考图、或参考视频抽帧画面）扩写为高质量的 AI 生视频提示词。',
-            '要求：',
-            '1. 重点补充自然的镜头运动（如缓慢推近、环绕跟拍、平滑过渡）、主体物理动态细节、环境微风/光影流转与电影质感；',
-            '2. 如果附带了多张参考素材（例如标注了【@图1 · 首帧】和【@图2 · 尾帧】，或多个主体参考图、或【@视频1 · 参考视频关键帧】），必须看懂每张素材的角色关系（例如首帧向尾帧的自然过渡演变，或多图主体互动，或延续参考视频的运镜与风格）；如果用户在草稿中使用了 @图1、@图2、@视频1 等指代，请在润色后的提示词中保留清晰的 @图1 / @图2 / @视频1 指代关系；',
-            '3. 语言保持与用户输入一致（用户未输入文字则默认输出中文），控制在 60~150 字以内，紧凑有画面感；',
-            '4. 只直接输出最终提示词正文，绝对不要输出任何解释、标题、引号或 Markdown 标记。',
-          ].join('\n')
-        : options.mode === 'edit'
-          ? [
-              '你是一位精准的 AI 多图融合与图像编辑指令优化专家。',
-              '任务：将用户的改图/融图想法（结合所给的 1 张或多张参考图）润色为清晰、高执行力的图像编辑提示词。',
-              '要求：',
-              '1. 明确指出需要修改、替换或跨图融合的视觉元素（当有多张参考图时，结合【@图1】【@图2】的角色分工清晰指明主体、姿势、背景或风格的来源与光影融合效果，若用户草稿用了 @图1/@图2 指代请保留该指代）；',
-              '2. 语言保持与用户输入一致（用户未输入文字则默认输出中文），控制在 50~135 字以内；',
-              '3. 只直接输出最终编辑指令正文，绝对不要输出任何解释、标题或引号。',
-            ].join('\n')
-          : [
-              '你是一位顶级视觉艺术总监与 AI 绘画提示词专家。',
-              '任务：将用户的简短生图想法扩写为画面层次丰富、审美高级的文生图提示词。',
-              '要求：',
-              '1. 自然融入主体细节、景别与构图视角、环境氛围、光影质感与艺术美学风格，避免堆砌无意义的乱码词；',
-              '2. 语言保持与用户输入一致（默认中文），控制在 60~140 字以内；',
-              '3. 只直接输出最终生图提示词正文，绝对不要输出任何解释、标题或引号。',
-            ].join('\n')
-
     const cleanDraft = options.draftPrompt.trim()
     const structuredRefs =
       options.referenceItems && options.referenceItems.length > 0
@@ -499,7 +527,8 @@ export class LyRouterClient {
             roleLabel: '参考图',
             kind: 'image' as const,
           }))
-    const attachVision = supportsVision && structuredRefs.length > 0
+    let attachVision = supportsVision && structuredRefs.length > 0
+    const systemInstruction = buildEnhancementInstruction(options, structuredRefs.length > 0)
 
     const textInstruction = cleanDraft
       ? `用户原始提示词草稿：${cleanDraft}\n请结合上方参考素材（如有）直接输出润色优化后的最终提示词：`
@@ -507,7 +536,7 @@ export class LyRouterClient {
         ? structuredRefs.length > 1
           ? '用户暂未输入文字，请仔细观察上方附带的多份参考素材及其角色标签（如首尾帧过渡、多主体融合或参考视频关键帧），直接构思并输出一段极具美感与连贯动态的生成提示词：'
           : '用户暂未输入文字，请仔细观察附带的参考画面，直接为它构思并输出一段极具美感与动态细节的生成提示词：'
-        : '请随机构思并直接输出一段极具电影美感的创意画面提示词：'
+        : '请随机构思并直接输出一段符合当前视觉配方的创意提示词：'
 
     const contentParts: Array<Record<string, unknown>> = []
     if (attachVision) {
@@ -527,46 +556,46 @@ export class LyRouterClient {
       contentParts.push({ type: 'text', text: textInstruction })
     }
 
-    const userContent: unknown = attachVision ? contentParts : textInstruction
-
-    const res = await this.authorizedFetch(`${this.endpoint.baseUrl}/chat/completions`, {
+    const textOnlyInstruction = !cleanDraft && structuredRefs.length > 0
+      ? '用户尚未输入文字。根据已知参考素材角色构思提示词，不要声称已看见参考画面。'
+      : textInstruction
+    const textOnly = [structuredRefs.map(item => [item.tag, item.roleLabel].filter(Boolean).join(' · ')).join('；'), textOnlyInstruction].filter(Boolean).join('\n')
+    const request = (vision: boolean) => this.authorizedFetch(`${this.endpoint.baseUrl}/chat/completions`, {
       method: 'POST',
       extraHeaders: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: modelId,
         messages: [
           { role: 'system', content: systemInstruction },
-          { role: 'user', content: userContent },
+          { role: 'user', content: vision ? contentParts : textOnly },
         ],
         temperature: 0.7,
         max_tokens: 400,
       }),
       signal: withTimeoutSignal(signal, 45_000),
     })
-
-    if (!res.ok) {
-      throw await formatHttpError(res, `POST /chat/completions (prompt-enhance, model=${modelId})`)
+    let res = await request(attachVision)
+    if (attachVision && [400, 415, 422].includes(res.status)) {
+      const failure = await res.clone().text()
+      if (/vision|image|multimodal|图像|图片|多模态/i.test(failure)) {
+        await res.body?.cancel()
+        attachVision = false
+        res = await request(false)
+      }
     }
-
-    const body = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>
+    if (!res.ok) throw await formatHttpError(res, `POST /chat/completions (prompt-enhance, model=${modelId})`)
+    const body = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
+    const preset = resolvePromptEnhancePreset(options.preset)
+    const parsed = parseEnhancedPromptResponse(body.choices?.[0]?.message?.content ?? '',
+      preset === 'auto' ? undefined : PRESET_LABELS[preset])
+    if (!parsed.enhancedPrompt) throw new Error('文本模型未返回有效的优化提示词内容。')
+    // If the model omitted a user-supplied tag, keep the original instruction containing it.
+    const tags = [...new Set(cleanDraft.match(/@(?:图|视频)\d+/gu) ?? [])]
+    const returnedTags = new Set<string>(parsed.enhancedPrompt.match(/@(?:图|视频)\d+/gu) ?? [])
+    if (tags.some(tag => !returnedTags.has(tag))) {
+      parsed.enhancedPrompt = `${cleanDraft}\n${parsed.enhancedPrompt}`
     }
-    let enhanced = body.choices?.[0]?.message?.content?.trim() ?? ''
-    enhanced = enhanced
-      .replace(/^```[a-zA-Z]*\s*/u, '')
-      .replace(/\s*```$/u, '')
-      .replace(/^["'“”‘’]+|["'“”‘’]+$/gu, '')
-      .trim()
-
-    if (!enhanced) {
-      throw new Error('文本模型未返回有效的优化提示词内容。')
-    }
-
-    return {
-      enhancedPrompt: enhanced,
-      modelUsed: modelId,
-      usedVision: attachVision,
-    }
+    return { ...parsed, modelUsed: modelId, usedVision: attachVision }
   }
 
   async listMediaModels(
@@ -769,7 +798,7 @@ export class LyRouterClient {
 
     if (lower.includes('gemini-nano-banana-3') && input.extraParams?.task === 'UPSCALE') {
       throw new Error(
-        'Nano Banana 3 的「直接超分 (UPSCALE)」模式必须连入一张参考源图；若是纯文生图直出 8K，请将任务模式切回「任务: 常规生图/改图」。',
+        'Nano Banana 3 的「高清超分」需要一张参考图。要直接用文字生成 8K 图片，请切回「常规生成」。',
       )
     }
 
@@ -817,6 +846,10 @@ export class LyRouterClient {
       forbiddenKeys,
     })
 
+    applyWatermark(payload, model, false, input.watermark, input.extraParams, knownSupportedParams)
+    checkResolutionTier(model, payload, dimConfig)
+    await this.beforeSubmit?.()
+    signal?.throwIfAborted()
     const res = await this.authorizedFetch(`${this.endpoint.baseUrl}/images/generations`, {
       method: 'POST',
       extraHeaders: { 'Content-Type': 'application/json' },
@@ -1009,6 +1042,15 @@ export class LyRouterClient {
       forbiddenKeys,
     })
 
+    applyWatermark(payload, model, false, undefined, input.extraParams, knownSupportedParams)
+    assertImageGroupTransport(allRefImages)
+    const actualImages = Array.isArray(payload.images)
+      ? payload.images.map(item => item.image_url)
+      : Array.isArray(payload.image) ? payload.image : [payload.image]
+    if (JSON.stringify(actualImages) !== JSON.stringify(allRefImages)) throw new ReferenceContractError('参考图字段与已准备的整组素材不一致。')
+    checkResolutionTier(model, payload, dimConfig)
+    await this.beforeSubmit?.()
+    signal?.throwIfAborted()
     const res = await this.authorizedFetch(`${this.endpoint.baseUrl}${targetPath}`, {
       method: 'POST',
       extraHeaders: { 'Content-Type': 'application/json' },
@@ -1270,6 +1312,16 @@ export class LyRouterClient {
       forbiddenKeys,
     })
 
+    applyWatermark(payload, model, true, input.watermark, input.extraParams, knownSupportedParams)
+    assertImageGroupTransport([candidateFirstFrame, candidateLastFrame, ...orderedReferenceImages].filter((x): x is string => Boolean(x)))
+    for (const [field, expected] of Object.entries({ first_frame: candidateFirstFrame, last_frame: candidateLastFrame, reference_image: formattedRefImage, input_reference: formattedInputRef, reference_audio: candidateRefAudio })) {
+      if (expected !== undefined && JSON.stringify(payload[field]) !== JSON.stringify(expected)) {
+        throw new ReferenceContractError(`当前模型不支持所选参考素材字段 ${field}，已停止提交。`)
+      }
+    }
+    checkResolutionTier(model, payload, dimConfig)
+    await this.beforeSubmit?.()
+    signal?.throwIfAborted()
     const res = await this.authorizedFetch(`${this.endpoint.baseUrl}/videos`, {
       method: 'POST',
       extraHeaders: { 'Content-Type': 'application/json' },
@@ -1301,7 +1353,9 @@ export class LyRouterClient {
       throw await formatHttpError(res, `GET /videos/${taskId}`)
     }
     const body = (await res.json()) as Record<string, unknown>
-    return parseVideoTaskState(body)
+    const state = parseVideoTaskState(body)
+    if (state.id && state.id !== taskId) throw new Error('视频查询返回了其他任务的结果，已停止下载，请重试查询。')
+    return { ...state, id: taskId }
   }
 
   async downloadVideoContent(options: {
@@ -1386,7 +1440,7 @@ export class LyRouterClient {
     workspaceDir: string
     outputDir?: string
     requestedPath?: string
-    onProgress?: (state: VideoTaskState) => void
+    onProgress?: (state: VideoTaskState) => void | Promise<void>
     signal?: AbortSignal
   }): Promise<{
     taskId: string
@@ -1401,7 +1455,7 @@ export class LyRouterClient {
     const deadline = startedAt + this.config.videoTimeoutMs
 
     let current = options.initialState ?? (await this.getVideoTask(taskId, signal))
-    onProgress?.(current)
+    await onProgress?.(current)
 
     while (true) {
       const normalized = current.status.toLowerCase()
@@ -1433,13 +1487,7 @@ export class LyRouterClient {
         }
       }
 
-      if (
-        normalized === 'failed' ||
-        normalized === 'error' ||
-        normalized === 'cancelled' ||
-        normalized === 'canceled' ||
-        normalized === 'expired'
-      ) {
+      if (isVideoTerminalFailure(current.status)) {
         throw new VideoTaskTerminalError(taskId, current.status, current.errorMessage)
       }
 
@@ -1453,7 +1501,7 @@ export class LyRouterClient {
 
       await sleep(this.config.videoPollIntervalMs, signal)
       current = await this.getVideoTask(taskId, signal)
-      onProgress?.(current)
+      await onProgress?.(current)
     }
   }
 }

@@ -14,9 +14,11 @@ const config = resolveConfig({
   outputDir: process.env.STUDIO_OUTPUT_DIR || 'outputs/lyrouter',
 })
 const ctx = new Context()
+// A development server has its own in-memory store. Keep it off the desktop
+// board by default, even when both processes share the same DSH_HOME.
 const store = new CanvasStore(workspaceDir, config.outputDir, {
   globalBoardPath:
-    process.env.STUDIO_ISOLATED_BOARD === '1' ? undefined : getGlobalBoardFilePath(),
+    process.env.STUDIO_ISOLATED_BOARD === '0' ? getGlobalBoardFilePath() : undefined,
 })
 await store.ensureLoaded()
 

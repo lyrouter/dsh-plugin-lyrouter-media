@@ -1,8 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { resolveLyRouterEndpoint } from '../auth.js'
-import type { CanvasStore } from '../canvas-store.js'
-import { LyRouterClient } from '../client.js'
+import type { CanvasNode, CanvasStore } from '../canvas-store.js'
+import { isVideoTerminalFailure, LyRouterClient, videoTaskProgress, videoTaskStage } from '../client.js'
+import { videoFailurePatch, videoTerminalFailure } from '../video-recovery.js'
+import { redactSensitiveUrls } from '../image-host.js'
 import type { LyRouterMediaConfig } from '../config.js'
 import { resolveWorkspaceDir } from '../storage.js'
 import { resolveEffectiveMediaSaveTarget } from '../storage-config.js'
@@ -80,71 +82,64 @@ export function createQueryVideoTool(
       })
       const client = new LyRouterClient(endpoint, config, { clientSource: 'agent' })
 
-      const existingNode = store?.findNodeByTaskId(args.taskId)
+      await store?.ensureLoaded()
+      const { taskId } = args
+      const existingNode = store?.findNodeByTaskId(taskId)
+      const patch = async (value: Partial<CanvasNode>) => {
+        if (!store || !existingNode) return
+        await store.patchNode(existingNode.id, value, undefined, taskId)
+      }
+      const resetError = {
+        error: undefined, errorCode: undefined, pendingHostPlanId: undefined, missingHostLocalPaths: undefined,
+      }
+      let knownComplete = existingNode?.errorCode === 'VIDEO_DOWNLOAD_FAILED' || existingNode?.taskStage === 'downloading'
+      try {
+        const initialState = args.wait ? undefined : await client.getVideoTask(taskId, exec.signal)
+        if (initialState && videoTaskStage(initialState.status) !== 'downloading') {
+          const terminal = videoTerminalFailure(initialState)
+          await patch(terminal ? videoFailurePatch(taskId, terminal) : {
+            status: 'running', ...videoTaskProgress(initialState), ...resetError,
+          })
+          return {
+            taskId,
+            status: initialState.status,
+            ...(initialState.progress !== undefined ? { progress: initialState.progress } : {}),
+            ...(initialState.errorMessage ? { errorMessage: redactSensitiveUrls(initialState.errorMessage) } : {}),
+          }
+        }
 
-      if (args.wait) {
+        // The one-shot path reaches here only after a completed response. Pass
+        // it through so there is no second poll and download errors are uniform.
         const done = await client.waitForVideoAndDownload({
-          taskId: args.taskId,
+          taskId,
+          initialState,
           workspaceDir,
           outputDir: saveTarget.effectiveDir,
           requestedPath: args.outputPath,
           signal: exec.signal,
+          onProgress: async state => {
+            if (isVideoTerminalFailure(state.status)) return
+            if (videoTaskStage(state.status) === 'downloading') knownComplete = true
+            await patch({ status: 'running', ...videoTaskProgress(state), ...resetError })
+          },
         })
-        if (store && existingNode) {
-          await store.patchNode(existingNode.id, {
-            status: 'completed',
-            filePath: done.filePath,
-            byteSize: done.byteSize,
-            elapsedMs: done.elapsedMs,
-            error: undefined,
-            errorCode: undefined,
-            pendingHostPlanId: undefined,
-            missingHostLocalPaths: undefined,
-          })
-        }
+        await patch({
+          status: 'completed',
+          filePath: done.filePath,
+          fileWorkspaceDir: workspaceDir,
+          byteSize: done.byteSize,
+          elapsedMs: done.elapsedMs,
+          ...resetError,
+        })
         return {
           taskId: done.taskId,
           status: done.status,
           filePath: done.filePath,
           byteSize: done.byteSize,
         }
-      }
-
-      const state = await client.getVideoTask(args.taskId, exec.signal)
-      const norm = state.status.toLowerCase()
-      if (norm === 'completed' || norm === 'succeeded' || norm === 'success') {
-        const downloaded = await client.downloadVideoContent({
-          taskId: args.taskId,
-          workspaceDir,
-          outputDir: saveTarget.effectiveDir,
-          requestedPath: args.outputPath,
-          fallbackDirectUrl: state.videoUrl,
-          signal: exec.signal,
-        })
-        if (store && existingNode) {
-          await store.patchNode(existingNode.id, {
-            status: 'completed',
-            filePath: downloaded.filePath,
-            byteSize: downloaded.byteSize,
-            error: undefined,
-            errorCode: undefined,
-            pendingHostPlanId: undefined,
-            missingHostLocalPaths: undefined,
-          })
-        }
-        return {
-          taskId: state.id,
-          status: state.status,
-          filePath: downloaded.filePath,
-          byteSize: downloaded.byteSize,
-        }
-      }
-
-      return {
-        taskId: state.id,
-        status: state.status,
-        ...(state.progress !== undefined ? { progress: state.progress } : {}),
-        ...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
+      } catch (err) {
+        await patch(videoFailurePatch(taskId, err, knownComplete, exec.signal?.aborted))
+        throw err
       }
     },
   })
