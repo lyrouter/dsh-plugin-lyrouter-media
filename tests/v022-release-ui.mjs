@@ -613,7 +613,13 @@ try {
     assert.equal(await undo.count(), 0)
     assert.equal(calls.chats.length, before + 1)
     assert.ok(calls.chats.at(-1).messages[1].content.some(part => part.type === 'image_url'))
-    const full = partial + '身面向镜头，微笑招手，脚下的阴影与树座方向一致。'
+    // Soft wrapping depends on the runner's CJK fonts. Three explicit lines
+    // exceed the two-line minimum without reaching the scrolling limit.
+    const full = [
+      partial + '身面向镜头，微笑招手。',
+      '脚下的阴影与树座方向一致。',
+      '人物和背景的光线保持一致。',
+    ].join('\n')
     studio.setChatResponse('[意图:精准改图]\n' + full, 'stop')
     await polish.click()
     await until(async () => await prompt.inputValue() === full && store.getNode(draft.id).prompt === full)
