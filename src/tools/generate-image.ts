@@ -1,3 +1,6 @@
+import { billingOverrideError, imageSpecSummary } from '../canvas-dimensions.js'
+import { ReferenceContractError } from '../reference-contract.js'
+import { canvasOptions } from '../param-profiles.js'
 import { DIALOG_POLICY, RESULT_GUIDANCE } from './dialog-policy.js'
 import { stat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
@@ -19,6 +22,8 @@ export function createGenerateImageTool(
     description:
       `Generate one or more images from a text prompt via LYRouter (https://api.lyrouter.com/v1/images/generations), ` +
       `strictly reusing ONLY the locally configured api.lyrouter.com API key. ` +
+      `Use either exact pixels or a ratio and tier. MiniMax H3 Image pixel size excludes area and aspect_ratio. ` +
+      `For qwen/qwen-image-3.0 use size auto/1K/2K or pixels, n=1–6, extraParams.enable_thinking and prompt_extend_mode=direct/agent (agent only for text). ` +
       `Supports model-specific personalized parameters via extraParams (e.g. layer_decomposition, background, output_format, output_compression, area, disable_prompt_enhanced, aigc_watermark). ` +
       `Default model: ${config.defaultImageModel}. ` +
       `[User Confirmation Policy] If the user did NOT specify a model or key preferences (aspect ratio/size, quality, count) AND did NOT explicitly ask to generate immediately or use defaults: ` +
@@ -61,7 +66,7 @@ export function createGenerateImageTool(
         type: 'object',
         additionalProperties: true,
         description:
-          'Optional dictionary of model-specific personalized parameters merged verbatim into the LYRouter JSON body (e.g. { "layer_decomposition": true, "background": "transparent", "output_format": "webp", "output_compression": 85 }).',
+          'Set n in only one place. Optional model-specific parameters (e.g. { "layer_decomposition": true, "background": "transparent", "output_format": "webp", "output_compression": 85 }).',
       },
       outputPath: {
         type: 'string',
@@ -82,21 +87,27 @@ export function createGenerateImageTool(
           model: { type: 'string', required: true },
           elapsedMs: { type: 'number', required: true },
           credentialSource: { type: 'string', required: true },
+          submittedParams: { type: 'object', additionalProperties: true },
           revisedPrompt: { type: 'string' },
         },
       },
       render(args, value) {
         const usedDefaultModel = !args?.model?.trim()
+        const params = value.submittedParams ?? {
+          ...args?.extraParams, size: args?.size ?? args?.extraParams?.size,
+          aspect_ratio: args?.aspectRatio ?? args?.extraParams?.aspect_ratio,
+        }
         const paramItems: string[] = [
           `模型: ${value.model}${usedDefaultModel ? '（默认）' : ''}`,
-          `尺寸/比例: ${args?.size || args?.aspectRatio ? [args?.aspectRatio, args?.size].filter(Boolean).join(' · ') : '模型默认'}`,
+          `尺寸/比例: ${imageSpecSummary(value.model, params)}`,
         ]
-        if (args?.quality) paramItems.push(`画质: ${args.quality}`)
-        if (typeof args?.n === 'number') paramItems.push(`张数: ${args.n}`)
-        if (typeof args?.watermark === 'boolean') paramItems.push(`水印: ${args.watermark ? '开启' : '关闭'}`)
-        if (args?.extraParams && Object.keys(args.extraParams).length > 0) {
-          paramItems.push(`扩展参数: ${JSON.stringify(args.extraParams)}`)
-        }
+        const options = value.submittedParams ?? args
+        if (options?.quality) paramItems.push(`画质: ${options.quality}`)
+        if (typeof options?.n === 'number') paramItems.push(`张数: ${options.n}`)
+        if (typeof options?.watermark === 'boolean') paramItems.push(`水印: ${options.watermark ? '开启' : '关闭'}`)
+        const extra = canvasOptions(value.submittedParams ?? args?.extraParams ?? {})
+        for (const key of ['size', 'area', 'ratio', 'aspect_ratio', 'seconds', 'quality', 'n', 'watermark']) delete extra[key]
+        if (Object.keys(extra).length) paramItems.push(`扩展参数: ${JSON.stringify(extra)}`)
         const lines = [
           `Image generated successfully via LYRouter (model: ${value.model}, ${(value.elapsedMs / 1000).toFixed(1)}s):`,
           `使用参数：${paramItems.join(' | ')}`,
@@ -113,6 +124,10 @@ export function createGenerateImageTool(
       },
     },
     async execute(args, exec) {
+      const model = args.model?.trim() || config.defaultImageModel
+      const extraParams = args.extraParams as Record<string, unknown> | undefined
+      const conflict = billingOverrideError(model, { n: args.n }, extraParams)
+      if (conflict) throw new ReferenceContractError(conflict)
       const endpoint = await resolveLyRouterEndpoint(ctx)
       const workspaceDir = await resolveWorkspaceDir(ctx, exec)
       store?.setWorkspaceDir(workspaceDir)
@@ -128,13 +143,13 @@ export function createGenerateImageTool(
       const result = await client.generateImage(
         {
           prompt: args.prompt,
-          model: args.model,
+          model,
           size: args.size,
           aspectRatio: args.aspectRatio,
           quality: args.quality,
           n: args.n,
           watermark: args.watermark,
-          extraParams: args.extraParams as Record<string, unknown> | undefined,
+          extraParams,
           outputPath: args.outputPath,
           outputDir: saveTarget.effectiveDir,
           workspaceDir,
@@ -151,20 +166,12 @@ export function createGenerateImageTool(
             status: 'completed',
             prompt: args.prompt,
             model: result.model,
-            params: {
-              size: args.size,
-              aspect_ratio: args.aspectRatio,
-              quality: args.quality,
-              n: args.n,
-              watermark: args.watermark,
-              ...(args.extraParams ?? {}),
-            },
+            params: result.submittedParams ?? {},
             filePath,
             fileWorkspaceDir: workspaceDir,
             byteSize: info?.size,
             source: 'agent',
             position: store.pickNextPosition(),
-            aspectRatio: args.aspectRatio,
             createdAt: Date.now(),
             elapsedMs: result.elapsedMs,
           })
@@ -176,6 +183,7 @@ export function createGenerateImageTool(
         model: result.model,
         elapsedMs: result.elapsedMs,
         credentialSource: endpoint.apiKeyRef,
+        submittedParams: result.submittedParams,
         ...(result.revisedPrompt ? { revisedPrompt: result.revisedPrompt } : {}),
       }
     },

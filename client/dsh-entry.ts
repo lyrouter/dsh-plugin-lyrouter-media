@@ -26,7 +26,26 @@ interface SessionUI {
 }
 
 interface PluginNavigation {
-  openBundle: (name: string) => void
+  openBundle?: (name: string) => void
+  openList?: () => void
+}
+
+function openPluginPage(nav?: PluginNavigation): boolean {
+  if (typeof nav?.openBundle === 'function') {
+    try {
+      nav.openBundle(TAB_ID)
+      return true
+    } catch {
+      // A host reload can invalidate the detail view. Try the installed list.
+    }
+  }
+  if (typeof nav?.openList !== 'function') return false
+  try {
+    nav.openList()
+    return true
+  } catch {
+    return false
+  }
 }
 
 function StudioIcon({ size = 18, className }: { size?: number; className?: string }): React.ReactElement {
@@ -76,7 +95,12 @@ function createStudioFrameComponent(
       const iframeOrigin = new URL(studioUrl, window.location.href).origin
       let intersecting = true
       const postCurrentState = () => {
-        iframeEl.contentWindow?.postMessage({ type: 'lyrouter:host-state', visible: intersecting && iframeEl.getClientRects().length > 0 && iframeEl.offsetWidth > 0 && iframeEl.offsetHeight > 0, canNavigate: Boolean(getNavigation?.()) }, iframeOrigin)
+        const nav = getNavigation?.()
+        iframeEl.contentWindow?.postMessage({
+          type: 'lyrouter:host-state',
+          visible: intersecting && iframeEl.getClientRects().length > 0 && iframeEl.offsetWidth > 0 && iframeEl.offsetHeight > 0,
+          canNavigate: typeof nav?.openBundle === 'function' || typeof nav?.openList === 'function',
+        }, iframeOrigin)
         // The main canvas owns native fullscreen. A sidebar state message
         // would reset its button on visibility changes or state queries.
         if (mainPanel) return
@@ -108,7 +132,12 @@ function createStudioFrameComponent(
         const data = ev.data as { type?: string; fullscreen?: boolean } | null
         if (!data) return
 
-        if (data.type === 'lyrouter:open-plugin') { getNavigation?.()?.openBundle(TAB_ID); return }
+        if (data.type === 'lyrouter:open-plugin') {
+          if (!openPluginPage(getNavigation?.())) {
+            iframeWin.postMessage({ type: 'lyrouter:plugin-navigation-failed' }, iframeOrigin)
+          }
+          return
+        }
         if (mainPanel && data.type === 'lyrouter:set-fullscreen') return
         if (data.type === 'lyrouter:query-fullscreen') {
           postCurrentState()

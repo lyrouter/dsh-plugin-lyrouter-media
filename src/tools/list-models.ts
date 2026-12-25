@@ -1,8 +1,10 @@
+import { audioLimits } from '../audio-references.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { resolveLyRouterEndpoint } from '../auth.js'
 import { LyRouterClient } from '../client.js'
 import type { LyRouterMediaConfig } from '../config.js'
+import { seedance26Profile, videoReferenceProfile } from '../param-profiles.js'
 
 export function createListMediaModelsTool(
   ctx: Context,
@@ -100,6 +102,23 @@ export function createListMediaModelsTool(
             }
           }
 
+          if (seedance26Profile(p.id)) primarySummaries.push('可选 -1 自动时长')
+          const refs = videoReferenceProfile(p.id)
+          if (refs) {
+            if (!refs.maxImages) primarySummaries.push('仅支持纯文本或单张首帧')
+            else {
+              const frames = refs.allowLastOnly ? '首帧、尾帧或首尾帧' : '首帧或首尾帧'
+              primarySummaries.push(`${frames}不能与参考素材混用`)
+              primarySummaries.push(`最多 ${refs.maxImages} 张参考图、${refs.maxVideos} 段视频、${refs.maxAudios} 段音频`)
+              const limit = audioLimits(p.id)
+              if (limit && refs.maxAudios) primarySummaries.push(
+                `音频 MP3/WAV，每段 ≤15 MB、${limit.minMs/1000}–${limit.maxMs/1000} 秒，合计 ≤${limit.totalMs/1000} 秒，重复引用重复计时`,
+              )
+              if (refs.maxTotal) primarySummaries.push(`素材合计不超过 ${refs.maxTotal} 份`)
+              if (refs.audioNeedsVisual) primarySummaries.push('音频需搭配参考图或视频')
+              if (refs.taskKey === 'reference_task_type') primarySummaries.push('延长时仅允许参考视频')
+            }
+          }
           return {
             id: p.id,
             displayName: p.displayName,

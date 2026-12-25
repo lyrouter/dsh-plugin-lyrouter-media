@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { writeFile } from 'node:fs/promises'
-import { makeMockStudio, enhanced, png, until } from './helpers/polish-mock.mjs'
+import { makeMockStudio, seedPreviews, enhanced, png, until } from './helpers/polish-mock.mjs'
 
 // Test runner only. Use an installed Playwright, or point to an external module explicitly.
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE
@@ -37,67 +37,6 @@ const dockScreenshot = async label => {
 const textContains = async (locator, text) => until(async () => (await locator.textContent())?.includes(text))
 const toast = async text => textContains(page.locator('.toast-bar'), text)
 const nano = 'google/gemini-nano-banana-3'
-
-// Distinct gallery items expose selection mistakes. The mocked download is a container
-// stub, so create a short, decodable video locally to exercise the actual picker preview.
-async function seedPreviews(images) {
-  const { stills, movie } = await page.evaluate(async () => {
-    const c = document.createElement('canvas')
-    c.width = 320
-    c.height = 180
-    const ctx = c.getContext('2d')
-    function paint(hue, x = 208) {
-      const sky = ctx.createLinearGradient(0, 0, 0, 160)
-      sky.addColorStop(0, `hsl(${hue}, 65%, 55%)`)
-      sky.addColorStop(1, '#fac89c')
-      ctx.fillStyle = sky
-      ctx.fillRect(0, 0, c.width, c.height)
-      ctx.beginPath()
-      ctx.arc(x, 73, 32, 0, Math.PI * 2)
-      ctx.fillStyle = '#fff2ce'
-      ctx.fill()
-      for (const [cx, cy, color] of [[110, 74, '#385079'], [250, 94, '#1a2846']]) {
-        ctx.beginPath()
-        ctx.moveTo(cx - 175, 180)
-        ctx.lineTo(cx, cy)
-        ctx.lineTo(cx + 175, 180)
-        ctx.fillStyle = color
-        ctx.fill()
-      }
-    }
-    const stills = [220, 355, 175, 275].map(hue => {
-      paint(hue)
-      return c.toDataURL().split(',')[1]
-    })
-    const stream = c.captureStream(15)
-    const recorder = new MediaRecorder(stream, { mimeType:'video/webm;codecs=vp8' })
-    const chunks = []
-    recorder.ondataavailable = e => chunks.push(e.data)
-    const finished = new Promise((resolve, reject) => {
-      recorder.onstop = resolve
-      recorder.onerror = reject
-    })
-    recorder.start()
-    for (let i = 0; i < 5; i++) {
-      paint(24, 160 + 10 * i)
-      await new Promise(resolve => setTimeout(resolve, 75))
-    }
-    recorder.stop()
-    await finished
-    stream.getTracks().forEach(t => t.stop())
-    return { stills, movie: Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer())) }
-  })
-  for (const [i, path] of images.entries()) {
-    await writeFile(path, Buffer.from(stills[i % stills.length], 'base64'))
-  }
-  const filePath = join(studio.workspace, 'preview.webm')
-  await writeFile(filePath, Buffer.from(movie))
-  await studio.store.upsertNode({
-    id:'video-preview', kind:'video', status:'completed', model:'qwen/happywan', params:{ seconds:7 },
-    source:'canvas', prompt:'视频首帧样例', filePath, byteSize:movie.length,
-    position:{ x:0, y:470 }, createdAt:Date.now(),
-  })
-}
 
 async function checkActions(id, labels) {
   const bar = node(id).locator('.card-actions-bar')
@@ -176,7 +115,7 @@ try {
   page.on('pageerror', err => pageErrors.push(err.message))
   const enlarged = await studio.seedImage('enlarged', { x:450, y:470 })
   const blank = await studio.seedImage('blank', { x:900, y:470 })
-  await seedPreviews([first.filePath, single.filePath, ...second.filePaths, enlarged.filePath, blank.filePath])
+  await seedPreviews(page, studio, [first.filePath, single.filePath, ...second.filePaths, enlarged.filePath, blank.filePath])
   await studio.store.patchNode(enlarged.id, {
     prompt:'', model:nano, params:{ task:'UPSCALE', size:'4K' }, elapsedMs:26_900, byteSize:5*1024*1024,
   })
@@ -210,6 +149,7 @@ try {
   assert.doesNotMatch(await page.locator('.dock-top-row').innerText(), /单独新建|已连线|独立生/)
   assert.match(await textarea().getAttribute('placeholder'), /描述画面.*@.*粘贴/)
   assert.equal(await enhanceButton.innerText(), 'AI 润色')
+  assert.equal(await page.locator('.dock-chat-hint').count(), 0, '独立页面没有左侧会话')
   assert.equal(await page.locator('.enhance-select:visible, [data-enhance-preset]:visible').count(), 0)
   await screenshot('00-overview')
   await dockScreenshot('18-create')
@@ -336,7 +276,7 @@ try {
   assert.equal(lineRect.width, 1)
   assert.ok(targetRect.x + targetRect.width <= lineRect.x && lineRect.x + lineRect.width <= refRect.x)
   assert.ok(await enhanceButton.isDisabled())
-  assert.equal(await submit().innerText(), '重做新版')
+  assert.equal(await submit().innerText(), '生成新版本')
   await dockScreenshot('19-result-target')
   await page.setViewportSize({ width:360, height:850 })
   await until(async () => await page.locator('.dock-container.compact').count() === 1)
@@ -472,6 +412,8 @@ try {
   assert.ok(await page.evaluate(async () => (await navigator.clipboard.read()).some(item => item.types.includes('image/png'))))
   await screenshot('03-lightbox-grid')
   const beforeEdit = ids()
+  const initialCalls = studio.calls.images.length + studio.calls.videos.length
+  const gridPrompt = studio.store.getNode(second.id).prompt
   await page.locator('[data-lightbox-action="spawn-edit"]').click()
   await page.locator('.lightbox-backdrop').waitFor({ state:'hidden' })
   const editDraft = await newestDraft(beforeEdit)
@@ -479,7 +421,10 @@ try {
   await until(async () => await textarea().evaluate(el => document.activeElement === el))
   assert.match(await textarea().getAttribute('placeholder'), /修改要求/)
   assert.match(await enhanceButton.innerText(), /看图写词/)
-  checked('灯箱跨卡、卡内、复制 PNG、弹窗粘贴隔离和精确子图改图')
+  assert.equal(editDraft.prompt, '')
+  assert.equal(studio.store.getNode(second.id).prompt, gridPrompt)
+  assert.equal(studio.calls.images.length + studio.calls.videos.length, initialCalls)
+  checked('UX-03 灯箱跨卡、卡内、复制 PNG、弹窗粘贴隔离和精确子图改图')
   if (await fit.count()) await fit.click()
   await page.waitForTimeout(400)
   await node(second.id).locator('.preview-zoom-btn').nth(1).click({ force:true })
@@ -498,7 +443,8 @@ try {
   assert.match(await pickerButton.innerText(), /添加参考素材/)
   assert.match(await textarea().getAttribute('placeholder'), /主体动作.*运镜/)
   await pickerButton.click()
-  await textContains(picker, '选择参考素材（图片 / 视频）')
+  await textContains(picker, '选择参考素材（图片 / 视频 / 音频）')
+  await textContains(picker, '添加本地音频')
   await textContains(picker, '上传本地素材')
   const preview = picker.locator('.asset-tile video')
   await preview.scrollIntoViewIfNeeded()
@@ -536,6 +482,24 @@ try {
   assert.ok(await node(running.id).locator('.media-running-progress-fill').evaluate(el => parseFloat(el.style.width)>0))
   await textContains(submit(), '生成中')
   assert.equal(await submit().isEnabled(), false)
+  await duration.selectOption('5')
+  await textContains(submit(), '并行生成')
+  assert.ok(await submit().isEnabled())
+  await duration.selectOption('__custom__')
+  await seconds.fill('7')
+  await seconds.blur()
+  await textContains(submit(), '生成中')
+  assert.ok(await submit().isDisabled())
+  const duplicate = []
+  const recordDuplicate = req => { if (req.method() === 'POST') duplicate.push(req.url()) }
+  page.on('request', recordDuplicate)
+  for (const key of ['Control+Enter', 'Meta+Enter']) await textarea().press(key)
+  await toast('正在生成，请勿重复提交')
+  page.off('request', recordDuplicate)
+  assert.deepEqual(duplicate, [])
+  assert.equal(studio.calls.videos.length, 1)
+  assert.equal(studio.store.getNode(running.id).params.seconds, 7)
+  checked('UX-04 运行卡时长改回后同时拦截按钮、Ctrl 和 Cmd 快捷键')
   await screenshot('04-video-queued')
   await textContains(node(running.id), 'AI 视频逐帧渲染中')
   await textarea().fill('修改为并行版本')
@@ -566,7 +530,7 @@ try {
   if (await fit.count()) await fit.click()
   await page.waitForTimeout(400)
   await node(first.id).locator('.card-prompt').click({ force:true })
-  await textContains(submit(), '重做新版')
+  await textContains(submit(), '生成新版本')
   const thumb = page.locator('.dock-target-thumb')
   await thumb.waitFor()
   const size = await thumb.boundingBox()
@@ -594,7 +558,33 @@ try {
   await until(async () => new URL(await tools.locator('a[download]').getAttribute('href'), base).searchParams.get('path') === selectedPath)
   await tools.getByRole('button', { name:'引用给 Agent' }).click()
   await until(() => page.evaluate(async path => await navigator.clipboard.readText() === path, selectedPath))
+  await toast('已复制素材路径，可粘贴到聊天框')
   checked('宫格主图切换后下载与引用路径一致')
+  await node(second.id).locator('.card-prompt').click()
+  await textContains(submit(), '生成新版本')
+  const edited = '为第二张图增加晚霞'
+  await textarea().fill(edited)
+  const cacheKey = 'lyrouter_draft_' + second.id
+  const cached = () => page.evaluate(key => localStorage.getItem(key), cacheKey)
+  const gridIds = ids()
+  const gridCalls = studio.calls.images.length + studio.calls.videos.length
+  await page.route('**/nodes/draft', route => route.fulfill({ status:400, json:{ error:'模拟创建失败' } }), { times:1 })
+  await page.locator('[data-dock-spawn-edit]').click()
+  await toast('创建卡片失败')
+  assert.equal(await cached(), edited)
+  assert.deepEqual(ids(), gridIds)
+  await page.locator('[data-dock-spawn-edit]').click()
+  const gridEdit = await newestDraft(gridIds)
+  await until(() => board().edges.some(e => e.target === gridEdit.id && e.source === second.id &&
+    e.sourceIndex === 1 && e.role === 'edit_source'))
+  await textContains(submit(), '开始生成')
+  assert.equal(gridEdit.prompt, edited)
+  assert.equal(await cached(), null)
+  assert.equal(studio.store.getNode(second.id).prompt, gridPrompt)
+  assert.equal(studio.calls.images.length + studio.calls.videos.length, gridCalls)
+  checked('UX-03 创作台改图取选中子图，创建失败保留修改，成功后清理原卡缓存')
+  if (await fit.count()) await fit.click()
+  await page.waitForTimeout(400)
   const beforeUpscale = ids()
   // The card's plus handle is the existing derivation menu.
   await node(second.id).locator('.wire-handle-out').click({ force:true })
@@ -749,8 +739,53 @@ try {
   await textarea().fill(newer)
   await notifyVisibility(true)
   await until(async () => await coldPrompt.inputValue() === newer)
-  await cold.close()
   checked('侧栏首次接收全屏通知前的输入可恢复，重新显示时同步另一画布的新草稿')
+
+  // Match Harness's retained iframe. Changing the panel mode must not reload Studio.
+  const host = cold.locator('[data-sidebar-right-panel]')
+  const hint = frame.locator('.dock-chat-hint')
+  for (const mode of ['right', 'main']) {
+    const url = base + '/dock-host-' + mode
+    await cold.route(url, route => route.fulfill({
+      contentType:'text/html',
+      body:`<div data-sidebar-right-panel="push"><iframe width="576" height="800" src="/api/lyrouter-media/studio?mode=${mode}"></iframe></div>`,
+    }))
+    await cold.goto(url)
+    await coldPrompt.fill('')
+    await coldPrompt.blur()
+    if (mode === 'main') {
+      assert.equal(await hint.count(), 0, '主面板不能提示用户操作左侧对话')
+      continue
+    }
+    await hint.waitFor()
+    assert.match(await hint.innerText(), /左侧对话.*生图、生视频/)
+    for (const width of [576, 360]) {
+      await cold.locator('iframe').evaluate((el, width) => { el.width = String(width) }, width)
+      await until(() => hint.evaluate((el, width) => innerWidth === width &&
+        el.closest('.dock-container').classList.contains('compact') === (width < 980), width))
+      assert.ok(await hint.evaluate(el => {
+        const bar = el.closest('.prompt-tools-bar')
+        const button = bar.querySelector('.enhance-pill')
+        const h = el.getBoundingClientRect()
+        const b = button.getBoundingClientRect()
+        return bar.scrollWidth <= bar.clientWidth + 1 && h.left >= 0 && h.right <= b.left &&
+          Math.abs(h.y + h.height / 2 - b.y - b.height / 2) < 2 &&
+          button.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2))
+      }), width + 'px 分屏提示与 AI 润色应同排且不遮挡')
+      await frame.locator('.dock-container').screenshot({ path:join(studio.root, 'chat-hint-' + width + '.png') })
+    }
+    await coldPrompt.fill('夕阳下的海边栈道')
+    await hint.waitFor({ state:'hidden' })
+    await coldPrompt.fill('')
+    await hint.waitFor()
+    await host.evaluate(el => { el.dataset.sidebarRightPanel = 'fullscreen' })
+    await hint.waitFor({ state:'hidden' })
+    await host.evaluate(el => { el.dataset.sidebarRightPanel = 'push' })
+    await hint.waitFor()
+    assert.equal(await coldPrompt.inputValue(), '')
+  }
+  await cold.close()
+  checked('仅分屏空草稿提示左侧对话可生图、生视频，输入或全屏时隐藏，清空及回到分屏时恢复')
   assert.deepEqual(pageErrors, [])
   console.log('UI_CASES_PASSED', cases.length, studio.root)
 } catch (err) {

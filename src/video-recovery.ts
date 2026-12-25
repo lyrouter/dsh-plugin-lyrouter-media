@@ -6,7 +6,7 @@ import { LyRouterApiError } from './reference-contract.js'
 /** A single, non-waiting Agent query must classify the same terminal states as the poller. */
 export function videoTerminalFailure(state: VideoTaskState): VideoTaskTerminalError | undefined {
   if (isVideoTerminalFailure(state.status)) {
-    return new VideoTaskTerminalError(state.id, state.status, state.errorMessage)
+    return VideoTaskTerminalError.fromState(state)
   }
 }
 

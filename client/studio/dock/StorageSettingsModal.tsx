@@ -104,9 +104,9 @@ export function StorageSettingsModal({
         <div className="modal-title">
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <FolderOpen size={17} color="#a5b4fc" />
-            图片与视频本地存储设置
+            图片与视频保存目录
           </span>
-          <button type="button" className="mini-btn" onClick={onClose}>
+          <button type="button" className="mini-btn" aria-label="关闭保存目录设置" onClick={onClose}>
             <X size={13} />
           </button>
         </div>
@@ -115,7 +115,7 @@ export function StorageSettingsModal({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ fontSize: 11.5, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 5 }}>
               <HardDrive size={12} color="#818cf8" />
-              {status?.workspaceFallback ? '未获取到会话工作区，当前保存到系统图片目录' : '当前保存目录'}
+              {status?.workspaceFallback ? '工作区不可用，当前保存到系统图片目录' : '当前保存目录'}
             </span>
             <button
               type="button"
@@ -142,29 +142,31 @@ export function StorageSettingsModal({
         <div className="storage-mode-grid">
           <button
             type="button"
-            className={`storage-mode-card ${mode === 'custom' ? 'active' : ''}`}
-            onClick={() => setMode('custom')}
+            className={`storage-mode-card ${mode === 'workspace' ? 'active' : ''}`}
+            aria-pressed={mode === 'workspace'}
+            onClick={() => setMode('workspace')}
           >
             <div className="storage-mode-head">
-              <strong>自定义固定目录（推荐）</strong>
-              {mode === 'custom' && <Check size={13} color="#a5b4fc" />}
+              <strong>跟随当前工作区（默认）</strong>
+              {mode === 'workspace' && <Check size={13} color="#a5b4fc" />}
             </div>
             <span className="field-desc">
-              跨工作区统一归档，所有画布和对话生成的图片、视频都集中保存在你指定的文件夹中。
+              默认保存在 <code>outputs/lyrouter</code>
             </span>
           </button>
 
           <button
             type="button"
-            className={`storage-mode-card ${mode === 'workspace' ? 'active' : ''}`}
-            onClick={() => setMode('workspace')}
+            className={`storage-mode-card ${mode === 'custom' ? 'active' : ''}`}
+            aria-pressed={mode === 'custom'}
+            onClick={() => setMode('custom')}
           >
             <div className="storage-mode-head">
-              <strong>跟随当前工作区</strong>
-              {mode === 'workspace' && <Check size={13} color="#a5b4fc" />}
+              <strong>自定义固定目录</strong>
+              {mode === 'custom' && <Check size={13} color="#a5b4fc" />}
             </div>
             <span className="field-desc">
-              保存在当前 DeepSeek Harness 会话工作区下的子目录（默认 <code>outputs/lyrouter</code>）。
+              跨工作区统一归档
             </span>
           </button>
         </div>
@@ -178,8 +180,9 @@ export function StorageSettingsModal({
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 type="text"
+                aria-label="自定义文件夹绝对路径"
                 className="field-input"
-                style={{ flex: 1, height: 33 }}
+                style={{ flex: 1, minWidth: 0, height: 33 }}
                 placeholder={
                   platform === 'win32'
                     ? '例如 D:\\LYRouter\\Media 或 ~/Pictures/LYRouter'
@@ -224,6 +227,7 @@ export function StorageSettingsModal({
             </div>
             <input
               type="text"
+              aria-label="工作区子目录名"
               className="field-input"
               style={{ height: 33 }}
               placeholder="outputs/lyrouter"
@@ -245,7 +249,7 @@ export function StorageSettingsModal({
         </label>
 
         <div style={{ fontSize: 11.5, color: '#94a3b8', lineHeight: 1.5 }}>
-          修改保存目录仅对后续新生成的图片、视频和上传素材生效；画布中历史已生成文件的预览与引用不受任何影响。
+          更改仅影响后续生成的作品和上传的素材。已有文件保留在原目录，仍可预览和引用。
         </div>
 
         {errMsg && (

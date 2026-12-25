@@ -531,6 +531,21 @@ try {
   const sixPlus = await sized('6m-plus.png', 6*1024*1024+1, 5)
   const seven = await sized('7m.png', 7*1024*1024, 6)
   await saveImageHostConfig(fakeCtx, { provider: 'lyrouter-assets', uploadMode: 'auto' })
+  // UX-15. One quota-bearing synthetic upload per manual official probe, even
+  // when generation is configured for direct submission. No user media or URL.
+  officialUploads = []
+  const officialProbe = await testImageHostConnectivity({
+    ctx: fakeCtx, baseConfig: fastConfig.imageHost,
+    draftPatch: { provider: 'lyrouter-assets', uploadMode: 'data-uri-only' },
+  })
+  assert.equal(officialProbe.ok, true)
+  assert.ok(officialProbe.upload.ok && officialProbe.read.ok && officialProbe.verify.ok)
+  assert.equal(officialUploads.length, 1)
+  const testImage = officialAssets.get(officialUploads[0])
+  assert.equal(testImage.content_type, 'image/png')
+  assert.equal(testImage.bytes.readUInt32BE(16), 1)
+  assert.equal(testImage.bytes.readUInt32BE(20), 1)
+  assert.doesNotMatch(JSON.stringify(officialProbe), /signature=|storage\.lyrouter\.com|sk-test-/)
   const prepare = sourceInputs => prepareImageEditGroup({ ctx: fakeCtx, baseConfig: fastConfig.imageHost, workspaceDir, model: 'alibaba/qwen-image-2.0', sourceInputs })
   for (const [inputs, uploadCount] of [[[smallA,bigB],0], [[bigB,smallA],0], [[six,sixMinus],0], [[six,six],0], [[six,sixPlus],2], [[seven,seven],1]]) {
     officialUploads = []
@@ -1276,7 +1291,9 @@ try {
 
     // D-02 & D-03 static + functional checks on PromptDock.tsx & App.tsx
     const dockSrc = await readFile(join(ROOT, 'client/studio/dock/PromptDock.tsx'), 'utf8')
-    assert.ok(dockSrc.includes('const nextUnwiredNum = connectedRefs.length + 1'), 'D-02: unwired candidates must use connectedRefs.length + 1')
+    assert.ok(dockSrc.includes("connectedRefs.filter(ref => ref.sourceNode.kind !== 'audio')"), 'D-02: visual numbering excludes audio')
+    assert.ok(dockSrc.includes("const nextUnwiredNum = (asset.kind === 'audio' ? audioItems.length : visualRefs.length) + 1"),
+      'D-02: unwired audio has its own sequence, images and videos share visual numbering')
     assert.ok(dockSrc.includes('(?!\\\\d)'), 'D-02: mention highlight regex must distinguish @图1 vs @图10')
 
     const appSrc = await readFile(join(ROOT, 'client/studio/App.tsx'), 'utf8')
@@ -1386,7 +1403,7 @@ try {
       const h3Req = gatewayCalls[prev]
       assert.equal(h3Req.body.size, '768P', 'minimax-h3-max extraParams.size must not overwrite normalized 768P')
       assert.equal(h3Req.body.seconds, 15, 'minimax-h3-max extraParams.seconds must not overwrite clamped 15')
-      assert.equal(h3Req.body.ratio, undefined)
+      assert.equal(h3Req.body.ratio, '16:9')
 
       await client.submitVideoTask({
         prompt: 'seedance video edit omit seconds',
@@ -1424,13 +1441,19 @@ try {
       assert.equal(gatewayCalls.at(-1).body.input_reference, 'https://cdn.example.com/raw.mp4')
       assert.equal(gatewayCalls.at(-1).body.seconds, undefined)
 
-      await client.submitVideoTask({
-        prompt: 'top-level inputReference beats conflicting extraParams.input_reference',
+      const beforeConflictingRefs = gatewayCalls.length
+      const editWithClip = {
+        prompt: 'reject conflicting structured and raw video, allow exact duplicate',
         model: 'bytedance/doubao-seedance-2.5-flash',
         inputReference: 'https://cdn.example.com/primary.mp4',
         seconds: 8,
-        extraParams: { input_reference: 'https://cdn.example.com/hijack.mp4', seconds: 8, omni_reference_task_type: 'edit' },
-      })
+      }
+      const clipParams = input_reference => ({ input_reference, seconds: 8, omni_reference_task_type: 'edit' })
+      await assert.rejects(client.submitVideoTask({
+        ...editWithClip, extraParams: clipParams('https://cdn.example.com/hijack.mp4'),
+      }), /input_reference/)
+      assert.equal(gatewayCalls.length, beforeConflictingRefs)
+      await client.submitVideoTask({ ...editWithClip, extraParams: clipParams(editWithClip.inputReference) })
       assert.equal(gatewayCalls.at(-1).body.input_reference, 'https://cdn.example.com/primary.mp4')
       assert.equal(gatewayCalls.at(-1).body.seconds, undefined)
 
@@ -1571,7 +1594,8 @@ try {
         { filePaths: ['/tmp/out.png'], model: 'google/gemini-nano-banana-3', elapsedMs: 5100, credentialSource: 'LYROUTER_API_KEY' },
       )[0].text
       assert.ok(editRenderExplicit.includes('参考图: 2 张 + 蒙版'))
-      assert.ok(editRenderExplicit.includes('16:9 · 2K'))
+      assert.ok(editRenderExplicit.includes('沿用底图尺寸'))
+      assert.ok(!editRenderExplicit.includes('16:9'))
 
       const vidRenderDefault = tVid.output.render(
         { prompt: 'ocean waves' },

@@ -1,9 +1,12 @@
+import { describeDimensions } from '../../../src/canvas-dimensions.js'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Film,
+  WandSparkles,
   Download,
   Maximize2,
   Minimize2,
@@ -157,10 +160,10 @@ export function ImageLightboxModal({
   }, [adjustZoom, goNext, goPrev, onClose, resetView])
 
   const shortModel = node.model.includes('/') ? node.model.split('/').slice(1).join('/') : node.model
+  const requested = describeDimensions(node)
   const specSummary = [
-    naturalSize ? `${naturalSize.w}×${naturalSize.h}` : undefined,
-    node.params.aspect_ratio || node.params.ratio,
-    node.params.size,
+    naturalSize ? `文件 ${naturalSize.w}×${naturalSize.h}` : undefined,
+    requested ? '请求 ' + requested : undefined,
     node.params.quality ? `Q:${String(node.params.quality)}` : undefined,
   ]
     .filter(Boolean)
@@ -193,13 +196,13 @@ export function ImageLightboxModal({
               子图 #{currentIndex + 1} / {allFiles.length}
             </span>
           )}
-          {specSummary && <span className="badge meta">{specSummary}</span>}
+          {specSummary && <span className="badge meta" title={specSummary}>{specSummary}</span>}
         </div>
 
         <div className="lightbox-controls">
-          <button type="button" className="mini-btn" data-lightbox-action="spawn-edit" onClick={() => onSpawn(node, currentIndex, 'image')}>🪄 以此图改图</button>
-          <button type="button" className="mini-btn" data-lightbox-action="spawn-video" onClick={() => onSpawn(node, currentIndex, 'video')}>🎬 以此图生视频</button>
-          <button type="button" className="mini-btn" data-lightbox-action="copy-image" onClick={() => onCopyImage(node, currentIndex)}>📋 复制图片</button>
+          <button type="button" className="mini-btn" data-lightbox-action="spawn-edit" onClick={() => onSpawn(node, currentIndex, 'image')}><WandSparkles size={12} /> 以此图改图</button>
+          <button type="button" className="mini-btn" data-lightbox-action="spawn-video" onClick={() => onSpawn(node, currentIndex, 'video')}><Film size={12} /> 以此图生视频</button>
+          <button type="button" className="mini-btn" data-lightbox-action="copy-image" onClick={() => onCopyImage(node, currentIndex)}><Copy size={12} /> 复制图片</button>
           {allFiles.length > 1 && onSelectGridImage && (
             <button
               type="button"

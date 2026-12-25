@@ -8,6 +8,7 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import { normalizeAudioMime } from './audio-inspection.js'
 
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -30,7 +31,10 @@ const EXT_BY_MIME: Record<string, string> = {
   'image/webp': 'webp',
   'image/gif': 'gif',
   'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
   'video/webm': 'webm',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
 }
 
 /**
@@ -71,7 +75,7 @@ function formatTimestamp(date = new Date()): string {
 export function inferExtensionFromMime(contentType?: string | null, fallback = 'png'): string {
   if (!contentType) return fallback
   const clean = contentType.split(';')[0]?.trim().toLowerCase() ?? ''
-  return EXT_BY_MIME[clean] ?? fallback
+  return EXT_BY_MIME[normalizeAudioMime(clean) ?? clean] ?? fallback
 }
 
 const KNOWN_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'])
@@ -229,6 +233,8 @@ export function validateImageBuffer(
   return { ext: 'bmp', mime: 'image/bmp' }
 }
 
+type VideoExtension = 'mp4' | 'mov' | 'webm'
+
 /**
  * Validates a streamed video file on disk (MP4/MOV ISO BMFF or WebM/Matroska) without loading it into RAM.
  * - Rejects HTML/JSON/XML error pages, empty files, 12-byte `ftyp` stubs, and truncated boxes.
@@ -237,7 +243,7 @@ export function validateImageBuffer(
 export async function validateVideoFile(
   filePath: string,
   contentType?: string | null,
-): Promise<{ ext: 'mp4' | 'webm'; byteSize: number }> {
+): Promise<{ ext: VideoExtension; byteSize: number }> {
   const info = await stat(filePath)
   const totalSize = info.size
   if (totalSize < 64) {
@@ -273,6 +279,7 @@ export async function validateVideoFile(
     // 2. MP4 / MOV (ISO BMFF): walk top-level boxes verifying `ftyp` + `moov` (head or tail) + non-empty `mdat` & no truncated box
     let offset = 0
     let hasFtyp = false
+    let ext: VideoExtension = 'mp4'
     let hasMoov = false
     let hasMdat = false
     let boxCount = 0
@@ -313,6 +320,10 @@ export async function validateVideoFile(
 
       if (offset === 0 && boxType === 'ftyp' && boxSize >= 16) {
         hasFtyp = true
+        // Only the major brand identifies QuickTime. Compatible brands can include qt too.
+        if (boxSize >= headerSize + 8 && head.toString('latin1', headerSize, headerSize + 4) === 'qt  ') {
+          ext = 'mov'
+        }
       }
       if (boxType === 'moov' && boxSize >= 16) {
         hasMoov = true
@@ -331,7 +342,7 @@ export async function validateVideoFile(
       )
     }
 
-    return { ext: 'mp4', byteSize: totalSize }
+    return { ext, byteSize: totalSize }
   } finally {
     await fh.close()
   }
@@ -427,7 +438,7 @@ export async function streamBodyToValidatedVideoFile(options: {
   body: ReadableStream<Uint8Array>
   contentType?: string | null
   signal?: AbortSignal
-}): Promise<{ filePath: string; byteSize: number; ext: 'mp4' | 'webm' }> {
+}): Promise<{ filePath: string; byteSize: number; ext: VideoExtension }> {
   const { finalPath, body, contentType, signal } = options
   await mkdir(dirname(finalPath), { recursive: true })
   const tmpPath = `${finalPath}.tmp-${randomBytes(4).toString('hex')}`
@@ -441,7 +452,7 @@ export async function streamBodyToValidatedVideoFile(options: {
     let resolvedFinalPath = finalPath
     const currentExt = extname(finalPath).toLowerCase()
     if (
-      (currentExt === '.mp4' || currentExt === '.webm') &&
+      (currentExt === '.mp4' || currentExt === '.mov' || currentExt === '.webm') &&
       currentExt !== `.${validated.ext}`
     ) {
       resolvedFinalPath = `${finalPath.slice(0, -currentExt.length)}.${validated.ext}`

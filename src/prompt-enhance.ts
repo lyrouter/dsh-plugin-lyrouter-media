@@ -14,6 +14,39 @@ export const PRESET_LABELS = {
 
 export type PromptEnhancePreset = keyof typeof PRESET_LABELS
 
+// Allow headroom for models that count reasoning against the completion budget.
+// The instruction below still asks for a concise, complete prompt.
+export const ENHANCEMENT_MAX_TOKENS = 2048
+
+export class IncompleteEnhancementError extends Error {
+  readonly code = 'INCOMPLETE_ENHANCEMENT'
+}
+
+interface EnhancementResponse {
+  choices?: Array<{ finish_reason?: string | null; message?: { content?: string | null } }>
+  stop_reason?: string
+  usage?: { completion_tokens?: number }
+}
+
+export function readEnhancementContent(response: unknown): string {
+  if (!response || typeof response !== 'object') return ''
+  const body = response as EnhancementResponse
+  const choice = body.choices?.[0]
+  const finish = choice?.finish_reason ?? body.stop_reason
+  const reason = typeof finish === 'string' ? finish.trim().toLowerCase() : undefined
+  // Some compatible endpoints omit the finish reason. A missing full stop is
+  // normal for keyword prompts, so never infer truncation from punctuation.
+  if (reason === 'length' || reason === 'max_tokens' || reason === 'max_output_tokens' ||
+      (!reason && (body.usage?.completion_tokens ?? 0) >= ENHANCEMENT_MAX_TOKENS)) {
+    throw new IncompleteEnhancementError('模型输出达到长度上限，已保留原文。请精简提示词或切换润色模型后重试。')
+  }
+  if (reason === 'content_filter') {
+    throw new IncompleteEnhancementError('润色模型未返回完整内容，已保留原文。请调整提示词后重试。')
+  }
+  const text = choice?.message?.content
+  return typeof text === 'string' ? text : ''
+}
+
 export interface PromptEnhanceContext {
   preset?: PromptEnhancePreset
   targetModel?: string
@@ -49,7 +82,7 @@ export function buildEnhancementInstruction(
   return [
     '你是视觉创作与提示词专家。先理解原始意图和参考素材，再选配方，输出可直接生成的提示词。',
     `任务模式：${options.mode}。目标生成模型：${options.targetModel || '未指定'}；画幅：${options.aspectRatio || '未指定'}；尺寸：${options.size || '未指定'}。`,
-    '阶段一：严格保留草稿中所有 @图1、@图2、@视频1 等序号与指代关系。参考素材按角色标签对应，不得更换序号。',
+    '阶段一：严格保留草稿中所有 @图1、@图2、@视频1、@音频1 等序号与指代关系。按原顺序保留音频标记，不猜测音频内容。参考素材按角色标签对应，不得更换序号。',
     hasReferences ? '看懂每张参考图、首尾帧和视频代表帧；局部修改、换装、材质或风格迁移时明确原图人物五官发型、姿态、产品轮廓、镜头机位及非修改区域等不变性锚点。' : '',
     '阶段二：先识别写实摄影、人像、广告海报、图标/贴纸、二次元/国风插画、手办、微缩剖面、平铺、裸眼3D、材质转换、精准改图或视频分镜，再匹配体裁。二次元插画采用清晰线条与分层色彩，国风插画依主题选择水墨、工笔或传统纹样。',
     preset === 'auto'
@@ -62,7 +95,7 @@ export function buildEnhancementInstruction(
       ? '补充与画面动作节奏同步的环境音、拟音音效或简短自然对白提示。' : '',
     `generateAudio=${String(options.generateAudio ?? '未指定')}。`,
     options.mode === 'video' ? RECIPES.cinematic_video : '',
-    '阶段三：第一行输出 [意图:4到8字方向名]，下一行直接输出紧凑、纯净的最终提示词正文（约60~150字）。不输出解释、标题、外层引号或Markdown。',
+    '阶段三：第一行输出 [意图:4到8字方向名]，下一行直接输出紧凑、完整的最终提示词正文（约60~150字）。保留用户指定的文案和约束，完整收尾。不输出解释、标题、外层引号或Markdown。',
   ].filter(Boolean).join('\n')
 }
 

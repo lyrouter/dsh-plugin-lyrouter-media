@@ -2,6 +2,7 @@ import { PRESET_LABELS, type PromptEnhancePreset } from '../../../src/prompt-enh
 import { clipboardImageFiles } from '../utils/clipboard.js'
 import React, { useMemo, useRef, useState } from 'react'
 import {
+  ArrowLeft,
   ArrowUp,
   Check,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   Image as ImageIcon,
   Loader2,
   LocateFixed,
+  Music2,
   SlidersHorizontal,
   WandSparkles,
   Plus,
@@ -29,22 +31,32 @@ import type {
   ModelParamProfile,
   ParamFieldSpec,
 } from '../types.js'
+import { QWEN_IMAGE_3, SEEDANCE_26_FLASH, canvasExtraParams, videoReferenceProfile } from '../../../src/param-profiles.js'
+import { BILLING_KEYS, DIMENSION_KEYS, canvasOverrideError, dimensionSource, dockSelection, SOURCE_LABELS } from '../../../src/canvas-dimensions.js'
+import { hasFirstFrame, hasLastFrame } from '../../../src/video-dimensions.js'
+import { planReferenceImages, videoCanvasWarning } from '../../../src/canvas-params.js'
+import { missingReferences, missingReferenceWarning, type MissingReference } from '../../../src/replay-references.js'
+import { displayRoleLabel, isVideoReferenceRole, roleNames } from '../../../src/canvas-roles.js'
 import { AdvancedParamsDrawer } from './AdvancedParamsDrawer.js'
 import { AspectResolutionPicker } from './AspectResolutionPicker.js'
 import { AssetStrip } from './AssetStrip.js'
 import { revealMention } from './picker-scroll.js'
+import { audioSlots, audioIssue, audioDurationError, type AudioSlot } from '../../../src/audio-references.js'
+import { formatAudioTime } from '../AudioPlayer.js'
+import { AudioChip, AudioControls, audioRows } from './AudioReferences.js'
 
 export interface PendingMentionInsertion {
   placeholder: string
   prevPrompt: string
   templatePrompt: string
   optimisticPrompt: string
-  prefix: '图' | '视频'
+  prefix: '图' | '视频' | '音频'
 }
 
 interface Props {
   collapsed?: boolean
   compact?: boolean
+  chatBesideCanvas?: boolean
   onToggleCollapsed?: () => void
   /** Currently selected canvas node (undefined = pure standalone creation mode!). */
   activeNode?: CanvasNodeData
@@ -71,9 +83,13 @@ interface Props {
   onChangePrompt: (text: string) => void
   paramValues: Record<string, unknown>
   onChangeParam: (key: string, value: unknown) => void
+  onChangeAudioSlots: (slots: AudioSlot[]) => void
+  onRepeatAudio?: (edgeId: string) => void
   onBatchChangeParams: (patch: Record<string, unknown>) => void
   rawExtraJson: string
   onChangeRawExtraJson: (text: string) => void
+  onConvertImages: (plan: NonNullable<ReturnType<typeof planReferenceImages>>, extra: Record<string, unknown>) => void
+  converting: boolean
   onChangeEdgeRole: (edgeId: string, role: CanvasEdgeRole) => void
   onRemoveEdge: (edgeId: string) => void
   onConnectCanvasImage: (
@@ -81,8 +97,9 @@ interface Props {
     mentionInsertion?: PendingMentionInsertion,
   ) => Promise<{ ok: boolean; indexNumber?: number }> | void
   onUploadLocalReference: (file: File) => Promise<void>
+  onRepairReference: (slot: MissingReference, file?: File) => Promise<void>
   onPasteImages: (files: File[]) => Promise<void>
-  onEnhancePrompt: (preset: PromptEnhancePreset) => Promise<void>
+  onEnhancePrompt: (preset: PromptEnhancePreset, audioCount: number) => Promise<void>
   enhancing: boolean
   previousPrompt?: string
   onUndoEnhance: () => void
@@ -91,6 +108,28 @@ interface Props {
   isDuplicateRunningSubmit?: boolean
   onBlockedDuplicateSubmit?: () => void
   onSubmit: () => void
+}
+
+function ReferenceRepair({ slot, repair }: { slot: MissingReference; repair: Props['onRepairReference'] }) {
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [busy, setBusy] = useState(false)
+  const video = slot.role === 'input_reference'
+  return (
+    <>
+      <input hidden type="file" accept={video ? 'video/*' : 'image/*'} ref={fileInput}
+        onChange={async e => {
+          const file = e.target.files?.[0]
+          e.target.value = ''
+          if (!file || busy) return
+          setBusy(true)
+          try { await repair(slot, file) } finally { setBusy(false) }
+        }} />
+      <button type="button" className="mini-btn" disabled={busy} onClick={() => fileInput.current?.click()}>
+        {busy ? '正在导入…' : video ? '补回视频' : '补回图片'}
+      </button>
+      <button type="button" className="mini-btn" disabled={busy} onClick={() => void repair(slot)}>移除此项</button>
+    </>
+  )
 }
 
 function groupModelsByVendor<T extends { id: string }>(models: T[]): Array<[string, T[]]> {
@@ -108,14 +147,12 @@ const VIDEO_ROLES: Array<{ value: CanvasEdgeRole; label: string }> = [
   { value: 'first_frame', label: '首帧' },
   { value: 'last_frame', label: '尾帧' },
   { value: 'reference_image', label: '参考图' },
-  { value: 'video_reference', label: '参考视频' },
-  { value: 'input_reference', label: '输入参考' },
 ]
 
 const IMAGE_ROLES: Array<{ value: CanvasEdgeRole; label: string }> = [
   { value: 'edit_source', label: '源图' },
   { value: 'edit_extra', label: '参考图' },
-  { value: 'mask', label: '遮罩' },
+  { value: 'mask', label: '蒙版' },
 ]
 
 const PRESET_TAGS: Record<PromptEnhancePreset, string> = {
@@ -176,6 +213,7 @@ function DurationControl({ field, value, onChange }: {
 export function PromptDock({
   collapsed = false,
   compact = false,
+  chatBesideCanvas = false,
   onToggleCollapsed,
   activeNode,
   targetNode,
@@ -199,13 +237,18 @@ export function PromptDock({
   onChangePrompt,
   paramValues,
   onChangeParam,
+  onChangeAudioSlots,
+  onRepeatAudio,
   onBatchChangeParams,
   rawExtraJson,
   onChangeRawExtraJson,
+  onConvertImages,
+  converting,
   onChangeEdgeRole,
   onRemoveEdge,
   onConnectCanvasImage,
   onUploadLocalReference,
+  onRepairReference,
   onPasteImages,
   onEnhancePrompt,
   enhancing,
@@ -218,7 +261,8 @@ export function PromptDock({
   onSubmit,
 }: Props) {
   const [preset, setPreset] = useState<PromptEnhancePreset>('auto')
-  const [panel, setPanel] = useState<'params' | 'assets' | 'enhance' | null>(null)
+  const [panel, setPanel] = useState<'params' | 'assets' | 'enhance' | 'audio' | null>(null)
+  const [audioDetailId, setAudioDetailId] = useState<string>()
   const drawerOpen = panel === 'params'
   const pickerOpen = panel === 'assets'
   const enhanceOpen = panel === 'enhance'
@@ -238,7 +282,20 @@ export function PromptDock({
   const mentionListRef = useRef<HTMLDivElement>(null)
   const mentionListId = React.useId()
 
-  const effectiveKind: 'image' | 'video' = activeNode ? activeNode.kind : standaloneKind
+  React.useLayoutEffect(() => {
+    const field = textareaRef.current
+    if (!field) return
+    // Keep CSS min/max heights in control on older embedded browsers too.
+    if (!CSS.supports('field-sizing', 'content')) {
+      field.style.height = 'auto'
+      field.style.height = field.scrollHeight + 'px'
+    }
+    // A replacement (e.g. AI polish or undo) should be readable from the start.
+    // While typing, let the browser keep the caret in view.
+    if (document.activeElement !== field) field.scrollTop = 0
+  }, [prompt, collapsed, compact])
+
+  const effectiveKind = activeNode && activeNode.kind !== 'audio' ? activeNode.kind : standaloneKind
   const videoPresets: PromptEnhancePreset[] = ['auto', 'cinematic_video', 'realistic', 'isometric_diorama', 'figure_chibi']
   const availablePresets = effectiveKind === 'video'
     ? videoPresets : (Object.keys(PRESET_LABELS) as PromptEnhancePreset[]).filter(key => key !== 'cinematic_video')
@@ -247,16 +304,18 @@ export function PromptDock({
     realistic: '写实纪实短片', isometric_diorama: '微缩移轴延时', figure_chibi: '3D 动画短片',
   }
   const targetFile = targetNode?.filePaths?.[targetNode.selectedIndex ?? 0] ?? targetNode?.filePath
-  const hasWiredImages = connectedRefs.length > 0
+  const visualRefs = useMemo(() => connectedRefs.filter(ref => ref.sourceNode.kind !== 'audio'), [connectedRefs])
+  const hasWiredImages = visualRefs.length > 0
   const nanoBanana = effectiveKind === 'image' && selectedModelId.toLowerCase().includes('nano-banana-3')
-  const isUpscale = nanoBanana && paramValues.task === 'UPSCALE'
-  const addReferenceLabel = effectiveKind === 'video' ? '添加参考素材' : '添加参考图'
   const presetTag = effectiveKind === 'video' && effectivePreset === 'figure_chibi'
     ? '动画' : PRESET_TAGS[effectivePreset]
 
   React.useEffect(() => {
     if (collapsed) setPanel(null)
   }, [collapsed])
+  React.useEffect(() => {
+    setPanel(current => current === 'audio' ? null : current)
+  }, [activeNode?.id, selectedModelId])
   React.useEffect(() => {
     if (!enhanceOpen) return
     function dismissOutside(event: Event) {
@@ -298,37 +357,141 @@ export function PromptDock({
 
   const groupedModels = useMemo(() => groupModelsByVendor(filteredModels), [filteredModels])
 
-  const extraJsonError = useMemo(() => {
+  const { extra, parsedExtra, extraJsonError, hasExtraDimensions } = useMemo(() => {
     const trimmed = rawExtraJson.trim()
-    if (!trimmed) return undefined
+    if (!trimmed) return {}
     try {
       const parsed = JSON.parse(trimmed)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return '必须是 JSON 对象 { ... }'
+        return { extraJsonError: '必须是 JSON 对象 { ... }' }
       }
+      const hasExtraDimensions = DIMENSION_KEYS.some(key => Object.hasOwn(parsed, key))
       if (nanoBanana && parsed.task === 'UPSCALE' && !canUpscale) {
-        return '高清超分需先添加参考图，或移除 JSON 中的 task 参数'
+        return { hasExtraDimensions, extraJsonError: '高清超分需先添加参考图，或移除 JSON 中的 task 参数' }
       }
-      return undefined
+      const extra = canvasExtraParams(selectedModelId, parsed)
+      let extraJsonError = canvasOverrideError(selectedModelId, paramValues, extra)
+      // Don't display an out-of-range JSON value that the transport would
+      // silently clamp, e.g. a 30-second request on a 15-second model.
+      for (const field of selectedModel?.primaryFields ?? []) {
+        if (extraJsonError || (field.key !== 'seconds' && field.key !== 'n')) continue
+        const value = extra[field.key]
+        if (value == null || field.options?.some(option => option.value === value)) continue
+        if (field.key === 'seconds' && dimensionSource(selectedModelId, 'video', { ...paramValues, ...extra }) === 'edit') continue
+        if (!Number.isInteger(value) || (field.min != null && Number(value) < field.min) ||
+            (field.max != null && Number(value) > field.max)) {
+          extraJsonError = `扩展 JSON 中的 ${field.key} 超出可用范围，请在${field.label}中重新选择。`
+        }
+      }
+      return { extra, parsedExtra: parsed, extraJsonError, hasExtraDimensions }
     } catch {
-      return 'JSON 语法错误'
+      return { extraJsonError: 'JSON 语法错误' }
     }
-  }, [rawExtraJson, nanoBanana, canUpscale])
+  }, [rawExtraJson, nanoBanana, canUpscale, selectedModelId, selectedModel, paramValues])
+
+  const effectiveParams = { ...paramValues, ...extra }
+  const controls = selectedModelId === SEEDANCE_26_FLASH && !extraJsonError ? effectiveParams : paramValues
+  function changePrimary(key: string, value: unknown) {
+    // Changing the picker replaces only its own JSON setting. Work with the
+    // unfiltered object so unknown options and media survive this edit.
+    if (parsedExtra && BILLING_KEYS.includes(key) &&
+        (Object.hasOwn(parsedExtra, key) || (key === 'seconds' && Object.hasOwn(parsedExtra, 'duration')))) {
+      const next = { ...parsedExtra }
+      delete next[key]
+      if (key === 'seconds') delete next.duration
+      onChangeRawExtraJson(Object.keys(next).length ? JSON.stringify(next, null, 2) : '')
+    }
+    onChangeParam(key, value)
+  }
+  const media = videoReferenceProfile(selectedModelId)
+  const audio = useMemo(() => effectiveKind === 'video' ? audioSlots(paramValues) : [], [effectiveKind, paramValues])
+  const audioInJson = effectiveKind === 'video' && !!extra && Object.hasOwn(extra, 'reference_audio')
+  const jsonAudioOnly = audioInJson && !audio.length
+  const displayedAudio = useMemo(() => jsonAudioOnly ? audioSlots(extra ?? {}) : audio, [jsonAudioOnly, extra, audio])
+  const canAddAudio = effectiveKind === 'video' && !!media?.maxAudios
+  const audioItems = useMemo(() => audioRows(displayedAudio, connectedRefs), [displayedAudio, connectedRefs])
+  const audioDetail = panel === 'audio' ? audioItems.find(item => item.slot.slotId === audioDetailId) : undefined
+  const audioOnlyEmpty = !!audioItems.length && !hasWiredImages && !prompt.trim()
+  const hasReferences = !!audioItems.length || hasWiredImages
+  const audioWarning = displayedAudio.length && !canAddAudio
+    ? '当前模型不支持参考音频，请移除或更换模型。'
+    : audioIssue(displayedAudio) || audioDurationError(selectedModelId, audioItems.map(item => item.durationMs))
+  const manageAudio = () => {
+    setPanel('params')
+    requestAnimationFrame(() => {
+      const field = document.querySelector<HTMLElement>(jsonAudioOnly ? '#extra-params-json' : '.audio-fields')
+      field?.focus({ preventScroll: true })
+      field?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+  const canAddVideo = effectiveKind === 'video' && media?.maxVideos !== 0
+  const audioAccept = '.mp3,.wav,audio/mpeg,audio/wav,audio/x-wav'
+  const fileAccept = [canAddVideo ? 'image/*,video/*' : 'image/*', ...(canAddAudio ? [audioAccept] : [])].join(',')
+  const pickFile = (accept = fileAccept) => {
+    if (!fileInputRef.current) return
+    fileInputRef.current.accept = accept
+    fileInputRef.current.click()
+  }
+  const addReferenceLabel = canAddVideo ? '添加参考素材' : '添加参考图'
+  const roles = connectedRefs.map(ref => ref.role)
+  const source = dimensionSource(selectedModelId, effectiveKind, effectiveParams, roles)
+  const isUpscale = source === 'upscale'
+  const needsVideo = source === 'edit' || source === 'extend'
+  const unlinked = paramValues._agentUnlinkedVideoRefs
+  const hasVideo = Boolean(effectiveParams.input_reference || paramValues._inputReferencePath ||
+    (Array.isArray(unlinked) && unlinked.some(ref => isVideoReferenceRole(ref?.role) && ref.path)) ||
+    connectedRefs.some(ref => ref.sourceNode.kind === 'video' || isVideoReferenceRole(ref.role)))
+  const dimensionConfig = selectedModel?.dimensionConfig
+  const selection = dimensionConfig && dockSelection(dimensionConfig, effectiveParams, source)
+  const editingImage = hasWiredImages || Boolean(paramValues._agentUnlinkedImageRefs || paramValues._imagePath)
+  const imageRefs = effectiveParams._agentUnlinkedImageRefs
+  const hasImageRole = (role: CanvasEdgeRole) =>
+    connectedRefs.some(ref => ref.role === role && ref.previewFilePath) ||
+    (Array.isArray(imageRefs) && imageRefs.some(ref => ref?.role === role && ref?.path))
+  const hasBase = hasImageRole('edit_source') || Boolean(effectiveParams._imagePath)
+  const missingFrame = paramValues._needsFirstFrame === true && !hasFirstFrame(effectiveParams) &&
+    !connectedRefs.some(ref => ref.role === 'first_frame')
+  const missingLast = paramValues._needsLastFrame === true && !hasLastFrame(effectiveParams) &&
+    !connectedRefs.some(ref => ref.role === 'last_frame')
+  const roleWarning = effectiveKind === 'video' && videoCanvasWarning(selectedModelId, effectiveParams, roles)
+  const gap = missingReferences(paramValues)[0]
+  const taskWarning = gap ? missingReferenceWarning(paramValues) : missingFrame
+    ? '原首帧未保存，请重新添加首帧'
+    : missingLast ? '原尾帧未保存，请重新添加尾帧'
+    : paramValues._needsSourceImage && !hasBase ? '原底图未保存，请重新添加底图'
+    : paramValues._needsMask && !hasImageRole('mask') ? '原蒙版未保存，请重新添加蒙版'
+    : needsVideo && !hasVideo ? '视频编辑和延长需要参考视频，请连接视频卡片。'
+    : source === 'mask' && effectiveParams.task ? '蒙版不能与其他任务同时使用，请切换到常规生成或移除蒙版'
+    : source === 'layers' && !canUpscale ? '图层拆分需要一张底图，请添加参考图或关闭图层拆分'
+    : selection?.unsupportedTier ? '原清晰度档位不可用，请重新选择清晰度'
+    : dimensionConfig?.mode === 'aspect-ratio-and-area' && effectiveParams.disable_prompt_enhanced === true &&
+        selection?.ratio === 'auto' ? '使用原提示词时，请选择固定比例或填写具体像素尺寸'
+    : selectedModelId === QWEN_IMAGE_3 && editingImage && effectiveParams.prompt_extend_mode === 'agent'
+      ? '改图不能使用 Agent 扩写，请切换为直接扩展或默认模式'
+      : audioWarning || roleWarning || extraJsonError
+  const conversion = roleWarning && taskWarning === roleWarning && !extraJsonError
+    ? planReferenceImages(selectedModelId, paramValues, roles, extra) : undefined
+  const drawerModel = selectedModel && !canUpscale && selectedModelId.includes('seedream')
+    ? { ...selectedModel, advancedFields: selectedModel.advancedFields.filter(field => field.key !== 'layer_decomposition') }
+    : selectedModel && selectedModelId === QWEN_IMAGE_3 && editingImage
+    ? { ...selectedModel, advancedFields: selectedModel.advancedFields.map(field => field.key === 'prompt_extend_mode'
+        ? { ...field, options: field.options?.filter(option => option.value !== 'agent') } : field) }
+    : selectedModel
 
   // The keyboard shortcut and the button must enforce the same reference and prompt requirements.
-  const canSubmit = !submitting && (Boolean(recoveryLabel) || (!modelWarning && !isDuplicateRunningSubmit && !extraJsonError &&
+  const canSubmit = !submitting && !converting && (Boolean(recoveryLabel) || (!modelWarning && !isDuplicateRunningSubmit && !extraJsonError && !taskWarning &&
     (isUpscale ? canUpscale : Boolean(prompt.trim()) ||
       (selectedModelId.toLowerCase().includes('wan3.0') && hasWiredImages))))
 
   const activePersonalizedCount = useMemo(() => {
     const advKeys = new Set((selectedModel?.advancedFields ?? []).map(f => f.key))
-    let count = 0
+    let count = audio.length > 0 ? 1 : 0
     for (const [k, v] of Object.entries(paramValues)) {
       if (advKeys.has(k) && v !== undefined && v !== '') count++
     }
     if (rawExtraJson.trim() && !extraJsonError) count++
     return count
-  }, [selectedModel, paramValues, rawExtraJson, extraJsonError])
+  }, [selectedModel, audio.length, paramValues, rawExtraJson, extraJsonError])
 
   const roleOptions = effectiveKind === 'video' ? VIDEO_ROLES : IMAGE_ROLES
 
@@ -336,10 +499,9 @@ export function PromptDock({
     () =>
       canvasAssets.filter(a => {
         if (a.id === activeNode?.id) return false
-        if (effectiveKind === 'image') return a.kind === 'image'
-        return a.kind === 'image' || a.kind === 'video'
+        return a.kind === 'image' || (canAddVideo && a.kind === 'video') || (canAddAudio && a.kind === 'audio')
       }),
-    [activeNode?.id, canvasAssets, effectiveKind],
+    [activeNode?.id, canvasAssets, canAddVideo, canAddAudio],
   )
 
   const connectedSourceIds = useMemo(
@@ -349,25 +511,36 @@ export function PromptDock({
 
   const mentionCandidates = useMemo(() => {
     const q = mentionState?.query.trim().toLowerCase() ?? ''
-    const wiredItems = connectedRefs.map(ref => {
+    const wiredItems = visualRefs.map(ref => {
       const token = ref.sourceNode.kind === 'video' ? `@视频${ref.indexNumber}` : `@图${ref.indexNumber}`
       return {
         key: `wired_${ref.edgeId}`,
         token,
         isWired: true as const,
         indexNumber: ref.indexNumber,
-        roleLabel: ref.label,
+        roleLabel: displayRoleLabel(ref),
+        aliases: [ref.label, ...roleNames(ref.role)],
         kind: ref.sourceNode.kind,
         previewPath: ref.previewFilePath || ref.sourceNode.filePath,
         summary: ref.sourceNode.prompt || '参考素材',
         sourceNode: ref.sourceNode,
       }
     })
-    const nextUnwiredNum = connectedRefs.length + 1
+    const audioMentions = audioItems.map(row => ({
+      key: 'audio_' + row.slot.slotId,
+      token: row.token,
+      isWired: true as const,
+      roleLabel: row.label,
+      aliases: ['参考音频', row.label],
+      kind: 'audio' as const,
+      summary: row.name + (row.durationMs ? ' · ' + formatAudioTime(row.durationMs) : ''),
+    }))
     const unwiredItems = selectableAssets
       .filter(a => !connectedSourceIds.has(a.id))
       .map(asset => {
-        const token = asset.kind === 'video' ? `@视频${nextUnwiredNum}` : `@图${nextUnwiredNum}`
+        const nextUnwiredNum = (asset.kind === 'audio' ? audioItems.length : visualRefs.length) + 1
+        const prefix = asset.kind === 'video' ? '视频' : asset.kind === 'audio' ? '音频' : '图'
+        const token = `@${prefix}${nextUnwiredNum}`
         const files = asset.filePaths?.length ? asset.filePaths : asset.filePath ? [asset.filePath] : []
         return {
           key: `canvas_${asset.id}`,
@@ -381,15 +554,16 @@ export function PromptDock({
           sourceNode: asset,
         }
       })
-    const all = [...wiredItems, ...unwiredItems]
+    const all = [...wiredItems, ...audioMentions, ...unwiredItems]
     if (!q) return all
     return all.filter(
       item =>
         item.token.toLowerCase().includes(q) ||
         item.roleLabel.toLowerCase().includes(q) ||
+        (item.isWired && item.aliases.some(name => name?.toLowerCase().includes(q))) ||
         item.summary.toLowerCase().includes(q),
     )
-  }, [connectedRefs, connectedSourceIds, mentionState?.query, selectableAssets])
+  }, [visualRefs, audioItems, connectedSourceIds, mentionState?.query, selectableAssets])
 
   const mentionIndex = Math.min(mentionState?.activeIndex ?? 0, mentionCandidates.length - 1)
   const activeMention = mentionState?.open ? mentionCandidates[mentionIndex] : undefined
@@ -401,14 +575,14 @@ export function PromptDock({
 
   const mentionedEdgeIds = useMemo(() => {
     const set = new Set<string>()
-    if (!prompt.trim() || connectedRefs.length === 0) return set
-    for (const ref of connectedRefs) {
+    if (!prompt.trim() || visualRefs.length === 0) return set
+    for (const ref of visualRefs) {
       const prefix = ref.sourceNode.kind === 'video' ? '视频' : '图'
       const re = new RegExp(`@${prefix}${ref.indexNumber}(?!\\d)`)
       if (re.test(prompt)) set.add(ref.edgeId)
     }
     return set
-  }, [connectedRefs, prompt])
+  }, [visualRefs, prompt])
 
   const insertMentionToken = (
     token: string,
@@ -427,7 +601,7 @@ export function PromptDock({
     if (autoConnectNode) {
       const placeholder = `__LYR_NEW_MENTION_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}__`
       const templatePrompt = `${before}${placeholder}${spacer}${after}`
-      const prefix: '图' | '视频' = autoConnectNode.kind === 'video' ? '视频' : '图'
+      const prefix = autoConnectNode.kind === 'video' ? '视频' : autoConnectNode.kind === 'audio' ? '音频' : '图'
       void onConnectCanvasImage(autoConnectNode, {
         placeholder,
         prevPrompt,
@@ -446,6 +620,17 @@ export function PromptDock({
     })
   }
 
+  const assetSelected = !activeNode && (targetNode?.source === 'upload' || targetNode?.source === 'frame-capture')
+  const editImage = targetNode?.status === 'completed' && targetNode.kind === 'image' && targetFile && (
+    <button type="button" className="mini-btn dock-spawn-edit" data-dock-spawn-edit
+      title={assetSelected
+        ? `新建图片改图草稿，保留当前${standaloneKind === 'video' ? '视频' : '图片'}草稿，退出选中即可返回`
+        : '用当前图片新建改图草稿'}
+      onClick={onSpawnEdit}>
+      <WandSparkles size={12} /> 以此图改图
+    </button>
+  )
+
   if (collapsed) {
     return (
       <div className="dock-container collapsed">
@@ -463,8 +648,8 @@ export function PromptDock({
               {effectiveKind === 'video' ? <Film size={12} /> : <ImageIcon size={12} />}
               {activeNode
                 ? activeNode.kind === 'video'
-                  ? '编辑视频节点'
-                  : '编辑图片节点'
+                  ? '编辑视频卡片'
+                  : '编辑图片卡片'
                 : effectiveKind === 'video'
                   ? '生视频'
                   : '生图'}
@@ -494,10 +679,12 @@ export function PromptDock({
       <input
         ref={fileInputRef}
         type="file"
-        accept={effectiveKind === 'video' ? 'image/*,video/*' : 'image/*'}
+        accept={fileAccept}
         style={{ display: 'none' }}
         onChange={e => {
           const file = e.target.files?.[0]
+          e.target.value = ''
+          e.target.accept = fileAccept
           if (file) {
             setPanel(null)
             void onUploadLocalReference(file)
@@ -508,10 +695,14 @@ export function PromptDock({
       {pickerOpen && (
         <div className="advanced-drawer asset-picker">
           <div className="drawer-header">
-            <strong>{effectiveKind === 'video' ? '选择参考素材（图片 / 视频）' : '选择画布参考图'}</strong>
+            <strong>{canAddAudio ? '选择参考素材（图片 / 视频 / 音频）' :
+              canAddVideo ? '选择参考素材（图片 / 视频）' : '选择画布参考图'}</strong>
             <div>
-              <button type="button" className="mini-btn" onClick={() => fileInputRef.current?.click()}>
-                <Upload size={12} /> {effectiveKind === 'video' ? '上传本地素材' : '上传本地图片'}
+              {canAddAudio && <button type="button" className="mini-btn" onClick={() => pickFile(audioAccept)}>
+                <Music2 size={12} /> 添加本地音频
+              </button>}
+              <button type="button" className="mini-btn" onClick={() => pickFile()}>
+                <Upload size={12} /> {canAddVideo ? '上传本地素材' : '上传本地图片'}
               </button>
               <button type="button" className="mini-btn" aria-label="关闭素材选择" onClick={() => setPanel(null)}>
                 <X size={12} />
@@ -530,7 +721,12 @@ export function PromptDock({
                       void onConnectCanvasImage(asset)
                       setPanel(null)
                     }}>
-                    {asset.kind === 'video' ? (
+                    {asset.kind === 'audio' ? (
+                      <span className="asset-audio">
+                        <Music2 size={22} aria-label="音频" />
+                        <span>{formatAudioTime(asset.durationMs)}</span>
+                      </span>
+                    ) : asset.kind === 'video' ? (
                       <span className="asset-video">
                         <video src={mediaFileUrl(assetFile)} preload="metadata" muted playsInline
                           draggable={false} aria-hidden="true" />
@@ -552,10 +748,25 @@ export function PromptDock({
         </div>
       )}
 
+      {audioDetail && (
+        <AudioControls row={audioDetail} slots={displayedAudio} onMove={onChangeAudioSlots}
+          onEditJson={jsonAudioOnly ? manageAudio : undefined}
+          onRepeat={canAddAudio && audioDetail.slot.kind === 'wired' && onRepeatAudio
+            ? () => {
+                setPanel(null)
+                if (audioDetail.slot.kind === 'wired') onRepeatAudio(audioDetail.slot.edgeId)
+              } : undefined}
+          onClose={() => setPanel(null)} />
+      )}
+
       {drawerOpen && (
         <AdvancedParamsDrawer
-          model={selectedModel}
-          values={paramValues}
+          key={`${activeNode?.id ?? 'new'}:${selectedModelId}`}
+          model={drawerModel}
+          audio={audio}
+          inJson={audioInJson}
+          onChangeAudioSlots={onChangeAudioSlots}
+          values={controls}
           onChangeValue={onChangeParam}
           rawExtraJson={rawExtraJson}
           onChangeRawExtraJson={onChangeRawExtraJson}
@@ -565,7 +776,26 @@ export function PromptDock({
       )}
 
       <div className="dock-panel" data-tour="dock">
-        {(submitting || activeNode?.status === 'pending' || activeNode?.status === 'running') && (
+        {taskWarning && !recoveryLabel && !submitting && (
+          <div role="alert" className="dock-input-warning">
+            <span>{taskWarning}</span>
+            {gap && <ReferenceRepair key={JSON.stringify([activeNode?.id, selectedModelId, gap])}
+              slot={gap} repair={onRepairReference} />}
+            {!gap && (audio.length > 0 || audioInJson) && (
+              <button type="button" className="mini-btn" onClick={manageAudio}>管理参考音频</button>
+            )}
+            {conversion && (
+              <button type="button" className="mini-btn convert-refs" disabled={submitting || converting}
+                title="保留素材顺序和提示词，取消首尾帧约束，不会自动生成"
+                onClick={() => onConvertImages(conversion, extra ?? {})}>全部转为参考图</button>
+            )}
+            {!gap && missingLast && !activeNode &&
+              <button type="button" className="mini-btn" onClick={() => onChangeParam('_needsLastFrame', undefined)}>取消尾帧</button>}
+            {!gap && missingFrame && !activeNode &&
+              <button type="button" className="mini-btn" onClick={() => onChangeParam('_needsFirstFrame', undefined)}>取消首帧</button>}
+          </div>
+        )}
+        {(submitting || (!taskWarning && (activeNode?.status === 'pending' || activeNode?.status === 'running'))) && (
           <div className={`dock-running-banner ${isDuplicateRunningSubmit || submitting ? 'locked' : 'fork-ready'}`}>
             {submitting ? (
               <>
@@ -576,7 +806,7 @@ export function PromptDock({
               <>
                 <Loader2 size={13} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
                 <span>
-                  生成中，请勿重复提交。修改提示词或模型后可并行生成。
+                  正在生成，请勿重复提交。修改提示词、模型或有效参数后可并行生成。
                 </span>
               </>
             ) : (
@@ -588,9 +818,22 @@ export function PromptDock({
           </div>
         )}
 
+        {assetSelected && !submitting && (
+          <div className="dock-asset-status">
+            <span role="status">仅选中，尚未引用
+              <span className="dock-asset-hint">{targetNode.kind === 'audio' && !canAddAudio
+                ? effectiveKind === 'image' ? ' · 切换到生视频后可引用' : ' · 当前模型不支持参考音频'
+                : targetNode.kind === 'video' && !canAddVideo
+                ? effectiveKind === 'image' ? ' · 切换到生视频后可引用' : ' · 当前模型不支持参考视频'
+                : ' · 用 + 或 @ 添加'}</span>
+            </span>
+            {editImage}
+          </div>
+        )}
+
         {/* Keep the current target visually separate from its inputs. */}
-        <div className="dock-top-row">
-          <div className="ref-thumbs-list">
+        <div className="dock-top-row" data-asset-selected={assetSelected || undefined}>
+          <div className="ref-thumbs-list" data-audio={!!audioItems.length || undefined}>
             {targetNode && (
               <div className="dock-target-group">
                 <button type="button" className="dock-target-thumb" title={`定位当前目标卡片（${targetNode.status === 'draft' ? '待生成' : targetNode.status === 'running' || targetNode.status === 'pending' ? '生成中' : targetNode.status === 'failed' ? '失败' : '已完成'}）`} onClick={() => onFocusTarget(targetNode.id)}>
@@ -598,14 +841,11 @@ export function PromptDock({
                     ? <img src={mediaFileUrl(targetFile)} alt="当前目标" />
                     : targetNode.status === 'running' || targetNode.status === 'pending' ? <Loader2 size={16} />
                     : targetNode.status === 'failed' ? <X size={16} />
+                    : targetNode.kind === 'audio' ? <Music2 size={16} />
                     : targetNode.kind === 'video' ? <Film size={16} /> : <ImageIcon size={16} />}
                   <LocateFixed className="dock-target-marker" size={13} aria-hidden="true" />
                 </button>
-                {targetNode.status === 'completed' && targetNode.kind === 'image' && targetFile && (
-                  <button type="button" className="mini-btn dock-spawn-edit" data-dock-spawn-edit onClick={onSpawnEdit}>
-                    <WandSparkles size={12} /> 垫此图改
-                  </button>
-                )}
+                {!assetSelected && editImage}
                 <span className="dock-top-divider" aria-hidden="true" />
               </div>
             )}
@@ -630,10 +870,11 @@ export function PromptDock({
               </div>
             )}
 
-            {connectedRefs.map(ref => {
+            {visualRefs.map(ref => {
               const refToken =
                 ref.sourceNode.kind === 'video' ? `@视频${ref.indexNumber}` : `@图${ref.indexNumber}`
               const isMentioned = mentionedEdgeIds.has(ref.edgeId)
+              const label = displayRoleLabel(ref)
               return (
                 <div
                   key={ref.edgeId}
@@ -672,24 +913,31 @@ export function PromptDock({
                     ref.previewFilePath && (
                       <img
                         src={mediaFileUrl(ref.previewFilePath)}
-                        alt={ref.label}
+                        alt={label}
                         style={{ cursor: 'pointer' }}
                         onClick={() => insertMentionToken(refToken)}
                       />
                     )
                   )}
-                  <select
-                    className="ref-role-select"
-                    value={ref.role}
-                    onChange={e => onChangeEdgeRole(ref.edgeId, e.target.value as CanvasEdgeRole)}
-                    title="切换该连线的参考角色"
-                  >
-                    {roleOptions.map(opt => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  {effectiveKind === 'video' && ref.sourceNode.kind === 'video' ? (
+                    <span className="ref-role-static" title={label}>
+                      {label === '参考视频' ? label : `参考视频 · ${label}`}
+                    </span>
+                  ) : (
+                    <select
+                      className="ref-role-select"
+                      value={ref.role}
+                      disabled={converting}
+                      onChange={e => onChangeEdgeRole(ref.edgeId, e.target.value as CanvasEdgeRole)}
+                      title="切换该连线的参考角色"
+                    >
+                      {roleOptions.filter(opt => media?.maxImages !== 0 || opt.value === 'first_frame' || opt.value === ref.role).map(opt => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
                     className="ref-remove-btn"
@@ -702,17 +950,31 @@ export function PromptDock({
               )
             })}
 
+            {audioItems.map(item => (
+              <AudioChip key={item.slot.slotId} row={item} prompt={prompt} active={item === audioDetail}
+                onInsert={() => insertMentionToken(item.token)}
+                onOpen={() => {
+                  if (item.missing) { manageAudio(); return }
+                  setAudioDetailId(item.slot.slotId)
+                  setPanel(item === audioDetail ? null : 'audio')
+                }}
+                onRemove={jsonAudioOnly ? undefined : () => {
+                  if (item === audioDetail) setPanel(null)
+                  onChangeAudioSlots(audio.filter(slot => slot.slotId !== item.slot.slotId))
+                }} />
+            ))}
+
             <button
               type="button"
-              className={`ref-plus-tile${hasWiredImages ? '' : ' with-label'}`}
+              className={`ref-plus-tile${hasReferences ? '' : ' with-label'}`}
               aria-expanded={pickerOpen}
-              aria-label={hasWiredImages ? '继续添加参考素材' : addReferenceLabel}
-              title={hasWiredImages ? '继续添加参考素材' :
-                `从画布选择${effectiveKind === 'video' ? '图片或视频' : '图片'}，或上传本地文件。也可按 Cmd/Ctrl+V 粘贴图片`}
+              aria-label={hasReferences ? '继续添加参考素材' : addReferenceLabel}
+              title={hasReferences ? '继续添加参考素材' :
+                `从画布选择${canAddAudio ? '图片、视频或音频' : canAddVideo ? '图片或视频' : '图片'}，或上传本地文件。也可按 Cmd/Ctrl+V 粘贴图片`}
               onClick={() => setPanel(pickerOpen ? null : 'assets')}
             >
               <Plus size={15} />
-              {!hasWiredImages && addReferenceLabel}
+              {!hasReferences && <span>添加<span className="ref-label-detail">{canAddVideo ? '参考素材' : '参考图'}</span></span>}
             </button>
           </div>
 
@@ -776,7 +1038,9 @@ export function PromptDock({
                     }
                   >
                     <div className="mention-thumb-wrap">
-                      {cand.kind === 'video' ? (
+                      {cand.kind === 'audio' ? (
+                        <div className="mention-video-icon audio"><Music2 size={14} /></div>
+                      ) : cand.kind === 'video' ? (
                         <div className="mention-video-icon">
                           <Film size={14} />
                         </div>
@@ -840,7 +1104,7 @@ export function PromptDock({
               onChangePrompt(val)
               const before = val.slice(0, caret)
               const match = /(?:^|[^a-zA-Z0-9._-])[@＠]([^\s@＠，。、；：）)]{0,12})$/u.exec(before)
-              if (match && (connectedRefs.length > 0 || selectableAssets.length > 0)) {
+              if (match && (hasReferences || selectableAssets.length > 0)) {
                 const query = match[1] ?? ''
                 const atStart = caret - query.length - 1
                 setMentionState({
@@ -899,6 +1163,12 @@ export function PromptDock({
           />
 
           <div className="prompt-tools-bar">
+            {chatBesideCanvas && !targetNode && !hasReferences && !prompt.trim() &&
+              previousPrompt === undefined && !panel && !submitting && (
+              <span className="dock-chat-hint" title="试试对 DeepSeek 说「用 LYRouter 生成一段海边日落的视频」，作品会自动同步到画布。">
+                <ArrowLeft size={14} aria-hidden="true" />左侧对话也能生图、生视频
+              </span>
+            )}
             {previousPrompt !== undefined && (
               <button
                 type="button"
@@ -915,11 +1185,12 @@ export function PromptDock({
                 type="button"
                 className="enhance-pill"
                 data-tour="enhance"
-                disabled={enhancing || isUpscale}
-                title={isUpscale ? '高清超分无需润色提示词' : '根据提示词和参考素材润色创作描述'}
+                disabled={enhancing || isUpscale || audioOnlyEmpty}
+                title={isUpscale ? '高清超分无需润色提示词' : audioOnlyEmpty
+                  ? '请先输入提示词或添加参考画面后再润色' : '根据提示词和参考素材润色创作描述'}
                 onClick={() => {
                   setPanel(null)
-                  void onEnhancePrompt(effectivePreset)
+                  void onEnhancePrompt(effectivePreset, audioItems.length)
                 }}
               >
                 {enhancing ? <Loader2 size={13} className="enhance-spinner" /> : <Sparkles size={13} />}
@@ -996,16 +1267,22 @@ export function PromptDock({
               ))}
             </select>
 
-            {selectedModel?.dimensionConfig && (
+            {source === 'mask' ? <span className="duration-unit">{SOURCE_LABELS.mask}</span> : dimensionConfig && (
               <AspectResolutionPicker
-                config={selectedModel.dimensionConfig}
-                paramValues={paramValues}
+                config={dimensionConfig}
+                source={source}
+                paramValues={effectiveParams}
+                hasExtraDimensions={hasExtraDimensions}
                 onApplyDimensionParams={onBatchChangeParams}
               />
             )}
 
             {(selectedModel?.primaryFields ?? []).map(field => {
-              const val = paramValues[field.key]
+              if (source === 'edit' && field.key === 'seconds') {
+                return <span key={field.key} className="duration-unit">沿用源时长</span>
+              }
+              const selected = controls[field.key] ?? (field.key === 'seconds' ? controls.duration : undefined)
+              const val = selected ?? (BILLING_KEYS.includes(field.key) ? extra?.[field.key] : undefined)
 
               if (field.control === 'boolean') {
                 const boolVal = typeof val === 'boolean' ? val : undefined
@@ -1035,7 +1312,7 @@ export function PromptDock({
                     {isAudio && (
                       <button
                         type="button"
-                        onClick={() => onChangeParam(field.key, boolVal === true ? false : true)}
+                        onClick={() => changePrimary(field.key, boolVal === true ? false : true)}
                         title="点击快速切换：带声音 / 无声音"
                         style={{
                           display: 'inline-flex',
@@ -1063,7 +1340,7 @@ export function PromptDock({
                       value={boolVal === undefined ? '' : boolVal ? 'true' : 'false'}
                       onChange={e => {
                         const raw = e.target.value
-                        onChangeParam(
+                        changePrimary(
                           field.key,
                           raw === '' ? undefined : raw === 'true',
                         )
@@ -1080,7 +1357,7 @@ export function PromptDock({
               if (field.allowCustom) {
                 return (
                   <DurationControl key={`${activeNode?.id ?? 'new'}:${selectedModelId}:${field.key}`}
-                    field={field} value={val} onChange={v => onChangeParam(field.key, v)} />
+                    field={field} value={val} onChange={v => changePrimary(field.key, v)} />
                 )
               }
 
@@ -1094,14 +1371,17 @@ export function PromptDock({
                   onChange={e => {
                     const raw = e.target.value
                     const numeric = ['seconds', 'duration', 'n'].includes(field.key)
-                    onChangeParam(field.key, raw === '' ? undefined : numeric ? Number(raw) : raw)
+                    changePrimary(field.key, raw === '' ? undefined : numeric ? Number(raw) : raw)
                   }}>
                   <option value="">{field.label}</option>
+                  {field.key === 'n' && typeof val === 'number' && !field.options?.some(opt => opt.value === val) &&
+                    <option value={val}>{val} 张</option>}
                   {field.options?.map(opt => {
+                    const blockedByMask = isTask && source === 'mask'
                     const needsImage = isTask && opt.value === 'UPSCALE' && !canUpscale
                     return (
-                      <option key={opt.value} value={opt.value} disabled={needsImage}>
-                        {needsImage ? '高清超分（需先加参考图）' : opt.label}
+                      <option key={opt.value} value={opt.value} disabled={needsImage || blockedByMask}>
+                        {blockedByMask ? opt.label + '（请移除蒙版）' : needsImage ? '高清超分（需先加参考图）' : opt.label}
                       </option>
                     )
                   })}
@@ -1128,7 +1408,7 @@ export function PromptDock({
               !isDuplicateRunningSubmit
             const showJustSubmitted = justSubmitted && !isForkReady && !submitting
             const showRunningLocked = submitting || isDuplicateRunningSubmit
-            const label = showRunningLocked ? '生成中' : recoveryLabel ? recoveryLabel : isForkReady ? '并行生成' : activeNode?.status === 'completed' ? '重做新版' : activeNode?.status === 'failed' ? '重新生成' : activeNode?.status === 'draft' ? '开始生成' : '生成'
+            const label = showRunningLocked ? '生成中' : recoveryLabel ? recoveryLabel : isForkReady ? '并行生成' : activeNode?.status === 'completed' ? '生成新版本' : activeNode?.status === 'failed' ? '重新生成' : activeNode?.status === 'draft' ? '开始生成' : '生成'
             return (
               <button
                 type="button"
@@ -1138,19 +1418,19 @@ export function PromptDock({
                 disabled={!canSubmit}
                 title={
                   (recoveryLabel && '使用原任务号查询或下载，不会重新生成') || modelWarning ||
-                  extraJsonError || (isUpscale && !canUpscale ? '高清超分需要参考图' :
+                  extraJsonError || taskWarning || (isUpscale && !canUpscale ? '高清超分需要参考图' :
                   submitting
                     ? '正在提交请求，请稍候…'
                     : isDuplicateRunningSubmit
-                      ? '当前卡片正在生成中，已锁定防重复提交（修改提示词或切换模型后可并行新建对比卡）'
+                      ? '修改提示词、模型或有效参数后可并行生成'
                       : isForkReady
                         ? '保留正在生成的原卡片，并在旁并行新建对比卡 (Cmd/Ctrl + Enter)'
                         : activeNode?.status === 'completed'
-                          ? '将保留当前原卡并在旁边新建分支卡片生成'
-                          : activeNode?.kind === 'video' && activeNode.status === 'failed'
-                          ? '重新生成将创建新视频任务，可能再次计费'
+                          ? '保留原作品，沿用原参考素材再生成一版'
+                          : activeNode?.status === 'failed'
+                          ? activeNode.kind === 'video' ? '重新生成将创建新视频任务，可能再次计费' : '重新生成可能再次计费'
                           : activeNode
-                          ? '使用当前连线与参数生成该节点 (Cmd/Ctrl + Enter)'
+                          ? '使用当前连线与参数生成此卡片 (Cmd/Ctrl + Enter)'
                           : '在画布新建并立即生成 (Cmd/Ctrl + Enter)')
                 }
                 onClick={onSubmit}

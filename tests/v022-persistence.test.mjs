@@ -23,6 +23,72 @@ async function fixture(t) {
   }
 }
 
+test('image cards recover the requested ratio on load and persist it on the next save', async t => {
+  const { file, create } = await fixture(t)
+  const qwen = 'qwen/qwen-image-3.0'
+  const original = snapshot([
+    { ...card(0), model: qwen, status: 'completed', aspectRatio: '1:1',
+      params: { _uiRatio: '16:9', _uiTier: '1K', size: '1280x720', n: 1 } },
+    { ...card(1), model: qwen, source: 'agent', params: { size: '1536x640' } },
+    { ...card(2), model: 'google/gemini-3-pro-image', params: { size: '1376x768' } },
+    { ...card(3), model: 'openai/gpt-image-2', params: { size: '1024x1824' } },
+    { ...card(4), kind: 'video', aspectRatio: 'adaptive', params: { size: '1280x720' } },
+    { ...card(5), source: 'upload', params: { size: '1280x720' } },
+  ])
+  await writeFile(file, original)
+  const store = create()
+  await store.ensureLoaded()
+  const expected = ['16:9', '21:9', '16:9', '9:16', 'adaptive', undefined]
+  assert.deepEqual(store.getSnapshot().nodes.map(n => n.aspectRatio), expected)
+  assert.equal(await read(file), original, 'opening a board should not write it')
+  await store.patchNode('n0', { prompt: '改图' })
+  const saved = JSON.parse(await read(file))
+  assert.deepEqual(saved.nodes.map(n => n.aspectRatio), expected)
+  assert.deepEqual(saved.nodes.map(n => n.params), JSON.parse(original).nodes.map(n => n.params))
+})
+
+test('draft ratio follows the current dimensions, including a return to automatic sizing', async t => {
+  const { create } = await fixture(t)
+  const store = create()
+  await store.upsertNode({ ...card(0), model: 'qwen/qwen-image-3.0' })
+  for (const [params, expected] of [
+    [{ _uiRatio: '9:16' }, '9:16'],
+    [{ size: '2K', aspect_ratio: '4:3' }, '4:3'],
+    [{ size: '2K' }, '1:1'],
+    [{ size: '1440X2560', _uiRatio: '16:9' }, '9:16'],
+    [{ size: '1200*900' }, '4:3'],
+    [{ _uiRatio: 'auto' }, 'auto'],
+    [{ size: '1280x720' }, '16:9'],
+    [{}, 'auto'],
+  ]) {
+    const node = await store.patchNode('n0', { params })
+    assert.equal(node.aspectRatio, expected, JSON.stringify(params))
+  }
+})
+
+test('switching image models resets stale draft ratios but preserves unrelated legacy cards', async t => {
+  const { file, create } = await fixture(t)
+  const store = create()
+  await writeFile(file, snapshot([{ ...card(1), aspectRatio: '4:3' }]))
+  const wide = { ...card(0), model: 'qwen/qwen-image-3.0', params: { size: '1280x720' } }
+  for (const [model, expected] of [
+    ['openai/gpt-image-2', '1:1'],
+    ['bytedance/doubao-seedream-5.5', 'auto'],
+    ['google/gemini-3-pro-image', 'auto'],
+    ['google/gemini-nano-banana-3', 'auto'],
+    ['minimax/minimax-h3-image', 'auto'],
+  ]) {
+    assert.equal((await store.upsertNode(wide)).aspectRatio, '16:9')
+    const switched = await store.patchNode('n0', { model, params: {} })
+    assert.equal(switched.aspectRatio, expected, model)
+  }
+  const custom = { size: '1280x720' }
+  assert.equal((await store.patchNode('n0', { params: custom })).aspectRatio, '16:9')
+  assert.equal((await store.patchNode('n0', { params: { ...custom, area: '2K' } })).aspectRatio, 'auto')
+  assert.equal((await store.patchNode('n0', { params: { ...custom, area: '2K', aspect_ratio: '3:4' } })).aspectRatio, '3:4')
+  assert.equal((await store.patchNode('n1', { prompt: '保留原比例' })).aspectRatio, '4:3')
+})
+
 test('concurrent first edits share the load and atomic saves never expose partial or stale boards', async t => {
   const { file, create } = await fixture(t)
   await writeFile(file, snapshot(Array.from({ length: 54 }, (_, i) => card(i))))
@@ -98,7 +164,7 @@ test('an unreadable board blocks mutations instead of replacing user data with a
     assert.equal(await read(file), broken)
     assert.equal(await read(file + '.bak'), '{')
   }
-  const future = JSON.stringify({ version: 2, nodes: [], edges: [] })
+  const future = JSON.stringify({ version: 3, nodes: [], edges: [] })
   await writeFile(file, future)
   await writeFile(file + '.bak', snapshot([card(0)]))
   const store = create()

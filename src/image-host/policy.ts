@@ -55,7 +55,6 @@ export async function executePlannedHostUploads(options: {
   taskKind?: 'image' | 'video'
   taskInputSignature?: string
   expectedInputCount?: number
-  extraReferenceAudioUrl?: string
   nodeId?: string
   configVersion?: string
   lyrouterApiKey?: string

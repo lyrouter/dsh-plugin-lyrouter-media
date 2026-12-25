@@ -1,3 +1,5 @@
+import { audioDurationError } from './audio-references.js'
+import { inspectAudioBuffer, MAX_AUDIO_BYTES, normalizeAudioMime } from './audio-inspection.js'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { basename, extname, isAbsolute, normalize, resolve } from 'node:path'
@@ -13,7 +15,10 @@ import {
   type PlannedUploadFile,
 } from './image-host.js'
 import { validateVideoFile, validateImageBuffer } from './storage.js'
-import { resolveModelParamProfile } from './param-profiles.js'
+import {
+  QWEN_IMAGE_3, resolveModelParamProfile, resolveDimensionApiPatch, resolveModelDimensionConfig,
+  videoReferenceError, videoReferenceProfile,
+} from './param-profiles.js'
 import { inspectMediaFile, sniffMediaMime } from './media-inspection.js'
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -52,6 +57,7 @@ export class ReferenceContractError extends Error {
 }
 
 export class LyRouterApiError extends Error {
+  readonly phase: 'submission' | 'request'
   readonly status: number
   readonly code?: string
   readonly param?: string
@@ -59,6 +65,7 @@ export class LyRouterApiError extends Error {
   readonly action: string
 
   constructor(options: {
+    phase?: 'submission' | 'request'
     status: number
     code?: string
     param?: string
@@ -68,11 +75,22 @@ export class LyRouterApiError extends Error {
   }) {
     super(redactSensitiveUrls(options.formattedMessage))
     this.name = 'LyRouterApiError'
+    this.phase = options.phase ?? 'request'
     this.status = options.status
     this.code = options.code
     this.param = options.param
     this.rawMessage = redactSensitiveUrls(options.rawMessage)
     this.action = options.action
+  }
+}
+
+// The generation has already been accepted. Never include a signed URL, CDN
+// response body or other download diagnostics in a persisted canvas error.
+export class ImageResultDownloadError extends Error {
+  constructor(index: number, status?: number) {
+    const detail = status ? ` (HTTP ${status})` : ''
+    super(`图片已生成，下载第 ${index} 张生成图片失败${detail}。请检查网络，重新生成可能再次计费。`)
+    this.name = 'ImageResultDownloadError'
   }
 }
 
@@ -121,6 +139,7 @@ async function inspectLocalFile(
   if (!mimeType || !mimeType.startsWith(fallbackKind + '/')) {
     throw new ReferenceContractError(`文件「${basename(absPath)}」不是可识别的${fallbackKind}素材。`)
   }
+  if (fallbackKind === 'audio' && inspected.size > MAX_AUDIO_BYTES) throw new ReferenceContractError('参考音频单段不能超过 15 MB。')
   const buf = fallbackKind === 'video' ? undefined : await readFile(absPath)
   if (fallbackKind === 'video') await validateVideoFile(absPath, mimeType)
   if (fallbackKind === 'image' && buf) validateImageBuffer(buf, mimeType)
@@ -136,7 +155,8 @@ function inspectDataUri(raw: string, kind: MediaKind): Awaited<ReturnType<typeof
   const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(raw)
   if (!match || match[2].length % 4 === 1) throw new ReferenceContractError('参考素材 data URI 无效。')
   const buf = Buffer.from(match[2], 'base64')
-  const mimeType = match[1].toLowerCase()
+  const rawType = match[1].toLowerCase()
+  const mimeType = kind === 'audio' ? normalizeAudioMime(rawType) ?? rawType : rawType
   if (!mimeType.startsWith(kind + '/') || sniffMediaMime(buf) !== mimeType) {
     throw new ReferenceContractError('参考素材 data URI 的内容与格式不符。')
   }
@@ -217,6 +237,48 @@ function isTruthyParam(val: unknown): boolean {
   return val === true || val === 'true' || val === 1 || val === '1'
 }
 
+export function resolveQwen3Size(params: Record<string, unknown>, editing: boolean): string | undefined {
+  const { n, prompt_extend_mode: mode, size, aspect_ratio: ratio } = params
+  if (params.mask != null) throw new ReferenceContractError('Qwen Image 3.0 不支持蒙版 (mask)。')
+  if (params.image != null || params.images != null || params.reference_image != null) {
+    throw new ReferenceContractError('Qwen Image 3.0 请通过改图工具或画布连线提供参考图。')
+  }
+  if (n != null && (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 6)) {
+    throw new ReferenceContractError('Qwen Image 3.0 单次生成张数 n 必须为 1–6 的整数。')
+  }
+  if (mode != null && mode !== 'direct' && mode !== 'agent') {
+    throw new ReferenceContractError('prompt_extend_mode 仅支持 direct 或 agent。')
+  }
+  if (editing && mode === 'agent') throw new ReferenceContractError('Qwen Image 3.0 的 agent 模式仅用于纯文生图。')
+  for (const key of ['enable_thinking', 'prompt_extend']) {
+    if (params[key] != null && typeof params[key] !== 'boolean') throw new ReferenceContractError(key + ' 必须为布尔值。')
+  }
+  const { seed, negative_prompt, response_format } = params
+  if (seed != null && (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 2147483647)) {
+    throw new ReferenceContractError('Qwen Image 3.0 的 seed 必须是 0 至 2147483647 的整数。')
+  }
+  if (negative_prompt != null && typeof negative_prompt !== 'string') {
+    throw new ReferenceContractError('Qwen Image 3.0 的 negative_prompt 必须为文本。')
+  }
+  if (response_format != null && response_format !== 'url' && response_format !== 'b64_json') {
+    throw new ReferenceContractError('Qwen Image 3.0 的 response_format 仅支持 url 或 b64_json。')
+  }
+  const config = resolveModelDimensionConfig(QWEN_IMAGE_3, false)
+  if (ratio != null && !config.ratios.some(r => r.value === ratio)) {
+    throw new ReferenceContractError('Qwen Image 3.0 不支持该预设比例，请使用具体像素尺寸。')
+  }
+  const raw = typeof size === 'string' ? size.trim().toUpperCase() : ''
+  if (size == null || raw === 'AUTO' || raw === '1K' || raw === '2K') {
+    return resolveDimensionApiPatch(config, typeof ratio === 'string' ? ratio : undefined, raw === 'AUTO' ? undefined : raw).size
+  }
+  const match = /^(\d+)[X*×](\d+)$/.exec(raw)
+  const w = Number(match?.[1]), h = Number(match?.[2])
+  if (!match || w * h < 512 ** 2 || w * h > 2048 ** 2 || Math.max(w, h) > Math.min(w, h) * 8) {
+    throw new ReferenceContractError('Qwen Image 3.0 需要 1K、2K 或具体宽高，总像素在 512²–2048² 之间，长短边比不超过 8:1。')
+  }
+  return w + 'x' + h
+}
+
 export function validateImageEditPreFlight(options: {
   model: string
   modelMeta?: ModelCapabilityHint
@@ -230,7 +292,7 @@ export function validateImageEditPreFlight(options: {
 
   if (!checkModelSupportsImageReferences(model, modelMeta)) {
     throw new ReferenceContractError(
-      `当前所选模型 (${model}) 不支持参考图编辑/参考生图。请切换为支持参考图的模型（如 Gemini Nano Banana 3、Gemini 3 Pro Image、Doubao Seedream 5.5、Qwen Image 2.0、MiniMax H3 Image 或 GPT-Image），避免静默更换模型。`,
+      `当前所选模型 (${model}) 不支持参考图编辑/参考生图。请切换为支持参考图的模型（如 Gemini Nano Banana 3、Gemini 3 Pro Image、Doubao Seedream 5.5、Qwen Image、MiniMax H3 Image 或 GPT-Image），避免静默更换模型。`,
     )
   }
 
@@ -243,9 +305,6 @@ export function validateImageEditPreFlight(options: {
     typeof extraParams?.task === 'string' && extraParams.task.trim()
       ? extraParams.task.trim()
       : undefined
-  const sizeUpper =
-    size?.trim().toUpperCase() ||
-    (typeof extraParams?.size === 'string' ? extraParams.size.trim().toUpperCase() : undefined)
 
   if (lower.includes('gemini-nano-banana-3') || lower.includes('nano-banana-3')) {
     const maxCount = hasMask ? 13 : 14
@@ -266,11 +325,8 @@ export function validateImageEditPreFlight(options: {
           'Nano Banana 3 的蒙版 (mask) 必须为 PNG 格式 (data:image/png;base64,...)。',
         )
       }
-      if (sizeUpper === '4K' || sizeUpper === '8K') {
-        throw new ReferenceContractError(
-          `Nano Banana 3 带蒙版 (mask) 编辑不支持 ${sizeUpper} 分辨率，请改选 1K 或 2K。`,
-        )
-      }
+      // The request builder omits both size and aspect_ratio for masks, even
+      // when the preceding regular edit used a 4K or 8K preset.
       if (taskVal) {
         throw new ReferenceContractError(
           `Nano Banana 3 带蒙版 (mask) 编辑与任务模式 (task="${taskVal}") 互斥，请关闭任务模式或移除蒙版。`,
@@ -308,12 +364,17 @@ export function validateImageEditPreFlight(options: {
   }
 
   if (lower.includes('qwen-image')) {
+    const name = model === QWEN_IMAGE_3 ? 'Qwen Image 3.0' : 'Qwen Image 2.0'
+    if (model === QWEN_IMAGE_3) {
+      resolveQwen3Size({ ...extraParams, size: size ?? extraParams?.size }, true)
+      if (sourceInputs.some(s => !s?.trim())) throw new ReferenceContractError('Qwen Image 3.0 参考图不能为空。')
+    }
     if (hasMask) {
-      throw new ReferenceContractError('Qwen Image 2.0 当前网关编辑适配器不支持蒙版 (mask) 参数。')
+      throw new ReferenceContractError(`${name} 当前网关编辑适配器不支持蒙版 (mask) 参数。`)
     }
     if (sourceInputs.length > 3) {
       throw new ReferenceContractError(
-        `Qwen Image 2.0 系列最多支持 3 张参考图（当前传入 ${sourceInputs.length} 张）。`,
+        `${name} 系列最多支持 3 张参考图（当前传入 ${sourceInputs.length} 张）。`,
       )
     }
   }
@@ -366,7 +427,42 @@ export interface PreparedImageSourceItem {
 export interface PreparedImageEditGroup {
   sources: PreparedImageSourceItem[]
   maskValue?: string
+  maskLocalAbsPath?: string
   hostStatus: ImageHostStatus
+}
+
+// Local image inputs belong to the submitting session. A global board's current
+// directory is not evidence of where a historical relative path came from.
+export function bindImagePath(value: string, workspace?: string): string | undefined {
+  const path = value.trim()
+  if (!path || isAbsolute(path) || /^(?:data:|[a-z][a-z0-9+.-]*:\/\/)/i.test(path)) return path
+  return workspace && isAbsolute(workspace) ? resolve(workspace, path) : undefined
+}
+
+export function bindImageInputs(params: Record<string, unknown>, workspace?: string): Record<string, unknown> {
+  const refs = params._agentUnlinkedImageRefs
+  if (!Array.isArray(refs) && typeof params._imagePath !== 'string') return params
+  const result = { ...params }
+  if (typeof params._imagePath === 'string') {
+    const path = bindImagePath(params._imagePath, workspace)
+    if (path === undefined) {
+      delete result._imagePath
+      result._needsSourceImage = true
+    } else result._imagePath = path
+  }
+  if (Array.isArray(refs)) {
+    result._agentUnlinkedImageRefs = refs.flatMap(ref => {
+      if (typeof ref?.path !== 'string') return [ref]
+      const path = bindImagePath(ref.path, workspace)
+      if (path !== undefined) return [{ ...ref, path }]
+      // Extra sources need their original position, even when unrecoverable.
+      if (ref.role === 'edit_extra') return [{ ...ref, path: null }]
+      if (ref.role === 'mask') result._needsMask = true
+      if (ref.role === 'edit_source') result._needsSourceImage = true
+      return []
+    })
+  }
+  return result
 }
 
 type RawImageSlot =
@@ -441,6 +537,7 @@ export async function prepareImageEditGroup(options: {
   const hostStatus = await describeImageHostStatus(ctx, baseConfig)
   // Mask is ALWAYS prepared independently as an inline PNG data URI (never uploaded to any host)
   let maskValue: string | undefined
+  let maskLocalAbsPath: string | undefined
   if (maskInput && maskInput.trim().length > 0) {
     const trimmedMask = maskInput.trim()
     if (trimmedMask.startsWith('data:')) {
@@ -452,6 +549,7 @@ export async function prepareImageEditGroup(options: {
       maskValue = trimmedMask
     } else {
       const maskLocal = await inspectLocalFile(workspaceDir, trimmedMask, 'image')
+      maskLocalAbsPath = maskLocal.absPath
       if (
         (model.toLowerCase().includes('nano-banana-3') ||
           model.toLowerCase().includes('gemini-nano-banana-3')) &&
@@ -503,7 +601,7 @@ export async function prepareImageEditGroup(options: {
         `Gemini 3.1 Flash Image 仅支持本地内联参考图，不支持远程 URL。`,
       )
     })
-    return { sources, maskValue, hostStatus }
+    return { sources, maskValue, maskLocalAbsPath, hostStatus }
   }
 
   const uploadSlotIndices = new Set<number>()
@@ -614,7 +712,31 @@ export async function prepareImageEditGroup(options: {
     }
   })
 
-  return { sources, maskValue, hostStatus }
+  return { sources, maskValue, maskLocalAbsPath, hostStatus }
+}
+
+// Never choose one source silently when paths, wires and advanced JSON disagree.
+export function orderedReferences(field: string, ...sources: unknown[]): string[] {
+  let result: string[] = []
+  const explicitClear = field === 'reference_audio' && sources.some(value =>
+    value === null || value === '' || (Array.isArray(value) && !value.length))
+  for (const source of sources) {
+    if (source == null || source === '') continue
+    const list = (Array.isArray(source) ? source : [source]).map(value => {
+      if (typeof value !== 'string' || !value.trim()) throw new ReferenceContractError(`参考素材字段 ${field} 格式无效。`)
+      return value.trim()
+    })
+    if (!list.length) continue
+    if (explicitClear || (result.length && JSON.stringify(result) !== JSON.stringify(list))) {
+      throw new ReferenceContractError(`请只用一种方式指定 ${field}，避免遗漏参考素材。`)
+    }
+    result = list
+  }
+  return result
+}
+
+export function singleOrList(items: string[]): string | string[] | undefined {
+  return items.length > 1 ? items : items[0]
 }
 
 export function validateVideoReferencePreFlight(options: {
@@ -623,7 +745,8 @@ export function validateVideoReferencePreFlight(options: {
   lastFrameInputs: string[]
   referenceImageInputs: string[]
   inputReferenceInputs: string[]
-  referenceAudioInput?: string
+  referenceAudioInput?: string | string[]
+  taskType?: unknown
 }): void {
   const {
     model,
@@ -635,54 +758,24 @@ export function validateVideoReferencePreFlight(options: {
   } = options
   const lower = model.toLowerCase()
 
-  if (firstFrameInputs.length > 1) {
-    throw new ReferenceContractError(
-      `视频生成最多只能指定 1 张「首帧」(first_frame)，当前连入了 ${firstFrameInputs.length} 张首帧。若需传入多张角色/风格参考图，请将连线角色改为「参考图」(reference_image)。`,
-    )
-  }
-  if (lastFrameInputs.length > 1) {
-    throw new ReferenceContractError(
-      `视频生成最多只能指定 1 张「尾帧」(last_frame)，当前连入了 ${lastFrameInputs.length} 张尾帧。`,
-    )
-  }
-
-  const hasFirst = firstFrameInputs.length === 1
-  const hasLast = lastFrameInputs.length === 1
+  const audios = orderedReferences('reference_audio', referenceAudioInput)
   const refImgCount = referenceImageInputs.length
   const inputRefCount = inputReferenceInputs.length
-  const hasAudio = Boolean(referenceAudioInput && referenceAudioInput.trim().length > 0)
-
-  const known = resolveModelParamProfile({ id: model, output_modalities: ['video'] }).supportedParams
-  const roles = [
-    [hasFirst, 'first_frame'], [hasLast, 'last_frame'],
-    [refImgCount > 0, 'reference_image'], [inputRefCount > 0, 'input_reference'], [hasAudio, 'reference_audio'],
-  ] as const
-  // Preserve explicit family-specific diagnostics below. Generic discovery cannot infer extra roles.
-  const knownFamily = /minimax-h3|magi-2|happywan|wan3\.0|wan-3|seedance|happyhorse/.test(lower)
-
-  if (hasLast && !hasFirst) {
-    throw new ReferenceContractError(
-      '官方网关要求：指定尾帧图 (last_frame) 时必须同时提供首帧图 (first_frame)。',
-    )
-  }
-
-  if (lower.includes('minimax-h3-max')) {
-    const unsupported: string[] = []
-    if (hasLast) unsupported.push('尾帧 (last_frame)')
-    if (refImgCount > 0) unsupported.push('主体参考图 (reference_image)')
-    if (inputRefCount > 0) unsupported.push('参考视频 (input_reference)')
-    if (hasAudio) unsupported.push('参考音频 (reference_audio)')
-    if (unsupported.length > 0) {
-      throw new ReferenceContractError(
-        `MiniMax H3 Max 仅支持纯文生视频或单张「首帧」(first_frame) 图生视频，不支持 ${unsupported.join('、')}。请调整连线角色或切换为普通 MiniMax H3 / Doubao Seedance / Wan 3.0。`,
-      )
+  const hasAudio = audios.length > 0
+  const hasFirst = firstFrameInputs.length > 0
+  const hasLast = lastFrameInputs.length > 0
+  const profile = videoReferenceProfile(model)
+  const conflict = videoReferenceError(model, {
+    first: firstFrameInputs.length, last: lastFrameInputs.length,
+    images: refImgCount, videos: inputRefCount, audios: audios.length,
+  }, options.taskType)
+  if (conflict) throw new ReferenceContractError(conflict)
+  // Unprofiled models keep the single-value transport; never truncate multiple inputs.
+  if (!profile) {
+    if (firstFrameInputs.length > 1 || lastFrameInputs.length > 1) {
+      throw new ReferenceContractError('首帧和尾帧各只能使用一张图片。')
     }
-  }
-
-  if (lower.includes('seedance') && hasAudio) {
-    throw new ReferenceContractError(
-      'Doubao Seedance 系列当前不支持参考音频 (reference_audio)。请移除参考音频（如需生成原生环境音/人声请开启「视频声音」开关），或切换为 HappyWan / Wan 3.0 / Magi-2。',
-    )
+    if (audios.length > 1) throw new ReferenceContractError('当前模型仅支持单段参考音频。')
   }
 
   if (lower.includes('happyhorse')) {
@@ -732,36 +825,13 @@ export function validateVideoReferencePreFlight(options: {
     }
   }
 
-  if (lower.includes('wan3.0') || lower.includes('wan-3')) {
-    if ((hasFirst || hasLast) && refImgCount > 0) {
-      throw new ReferenceContractError(
-        'Wan 3.0 的「首尾帧模式」(first_frame / last_frame) 与「主体参考图模式」(reference_image) 互斥，请仅保留其中一种参考角色。',
-      )
-    }
-    if (refImgCount > 10) {
-      throw new ReferenceContractError(
-        `Wan 3.0 最多支持 10 张主体参考图（当前传入 ${refImgCount} 张）。`,
-      )
-    }
-  }
-
-  if (lower.includes('magi-2')) {
-    if ((hasFirst || hasLast) && refImgCount > 0) {
-      throw new ReferenceContractError(
-        'Magi-2 的「首尾帧模式」(first_frame / last_frame) 与「主体参考图模式」(reference_image) 互斥，请仅保留其中一种参考角色。',
-      )
-    }
-    if (refImgCount > 10) {
-      throw new ReferenceContractError(
-        `Magi-2 最多支持 10 张主体参考图（当前传入 ${refImgCount} 张）。`,
-      )
-    }
+  if (profile && lower.includes('magi-2')) {
     const allMagiRefs = [
       ...firstFrameInputs,
       ...lastFrameInputs,
       ...referenceImageInputs,
       ...inputReferenceInputs,
-      ...(hasAudio ? [referenceAudioInput!.trim()] : []),
+      ...audios,
     ]
     const nonHttpsUrl = allMagiRefs.find(r => /^http:\/\//i.test(r.trim()))
     if (nonHttpsUrl) {
@@ -770,14 +840,20 @@ export function validateVideoReferencePreFlight(options: {
       )
     }
   }
-  if (knownFamily) {
+  if (profile || lower.includes('happyhorse')) {
+    const known = resolveModelParamProfile({ id: model, output_modalities: ['video'] }).supportedParams
+    const roles = [
+      [hasFirst, 'first_frame'], [hasLast, 'last_frame'], [refImgCount > 0, 'reference_image'],
+      [inputRefCount > 0, 'input_reference'], [hasAudio, 'reference_audio'],
+    ] as const
     const unsupported = roles.find(([used, field]) => used && !known.includes(field))
     if (unsupported) throw new ReferenceContractError(`当前模型不支持参考素材字段 ${unsupported[1]}。`)
   }
-
 }
 
 export interface PreparedVideoItem {
+  sha256?: string
+  durationMs?: number
   value: string
   localAbsPath?: string
   byteSize?: number
@@ -789,8 +865,19 @@ export interface PreparedVideoReferences {
   lastFrame?: PreparedVideoItem
   referenceImages: PreparedVideoItem[]
   inputReferences: PreparedVideoItem[]
+  referenceAudios: PreparedVideoItem[]
   referenceAudio?: PreparedVideoItem
   hostStatus: ImageHostStatus
+}
+
+export function preparedVideoFields(group: PreparedVideoReferences) {
+  return {
+    firstFrame: group.firstFrame?.value,
+    lastFrame: group.lastFrame?.value,
+    referenceImages: group.referenceImages.map(item => item.value),
+    inputReference: singleOrList(group.inputReferences.map(item => item.value)),
+    referenceAudio: singleOrList(group.referenceAudios.map(item => item.value)),
+  }
 }
 
 interface VideoSlotDescriptor {
@@ -815,14 +902,14 @@ export async function prepareVideoReferences(options: {
   lastFrameInputs: string[]
   referenceImageInputs: string[]
   inputReferenceInputs: string[]
-  referenceAudioInput?: string
+  referenceAudioInput?: string | string[]
+  taskType?: unknown
   forceUploadAllLocals?: boolean
   purpose?: string
   nodeId?: string
   taskKind?: 'image' | 'video'
   taskInputSignature?: string
   expectedInputCount?: number
-  extraReferenceAudioUrl?: string
   lyrouterApiKey?: string
   beforeUpload?: () => Promise<void>
   onUploadProgress?: (done: number, total: number) => void
@@ -844,7 +931,6 @@ export async function prepareVideoReferences(options: {
     taskKind,
     taskInputSignature,
     expectedInputCount,
-    extraReferenceAudioUrl,
     signal,
   } = options
 
@@ -855,6 +941,7 @@ export async function prepareVideoReferences(options: {
     referenceImageInputs,
     inputReferenceInputs,
     referenceAudioInput,
+    taskType: options.taskType,
   })
 
   const hostStatus = await describeImageHostStatus(ctx, baseConfig)
@@ -903,15 +990,16 @@ export async function prepareVideoReferences(options: {
       rawInput: raw,
     })
   })
-  if (referenceAudioInput && referenceAudioInput.trim().length > 0) {
+  orderedReferences('reference_audio', referenceAudioInput).forEach((rawInput, idx, inputs) => {
     descriptors.push({
       key: 'referenceAudio',
-      roleLabel: '参考音频',
+      arrayIndex: idx,
+      roleLabel: inputs.length > 1 ? `参考音频 #${idx + 1}` : '参考音频',
       requirePublicHttpsUrl: !magiSupportsInlineAudio,
       fallbackKind: 'audio',
-      rawInput: referenceAudioInput,
+      rawInput,
     })
-  }
+  })
 
   type InspectedVideoSlot =
     | { desc: VideoSlotDescriptor; mode: 'existing'; item: PreparedVideoItem }
@@ -960,6 +1048,17 @@ export async function prepareVideoReferences(options: {
   }
   const inspected: InspectedVideoSlot[] = []
   for (const desc of descriptors) inspected.push(await inspectSlot(desc))
+
+  const audioDurations = inspected.filter(slot => slot.desc.key === 'referenceAudio').map((slot, i) => {
+    if (slot.mode === 'existing') return undefined
+    try {
+      return inspectAudioBuffer(slot.local.buf!, slot.local.mimeType).durationMs
+    } catch (err) {
+      throw new ReferenceContractError('音频 ' + (i + 1) + '：' + (err instanceof Error ? err.message : '无法读取文件。'))
+    }
+  })
+  const durationError = audioDurationError(model, audioDurations)
+  if (durationError) throw new ReferenceContractError(durationError)
 
   const pictureSlots = inspected.filter(slot => slot.desc.fallbackKind === 'image')
   const localPictures = pictureSlots.filter(slot => slot.mode === 'local')
@@ -1019,7 +1118,6 @@ export async function prepareVideoReferences(options: {
       taskKind: taskKind ?? 'video',
       taskInputSignature,
       expectedInputCount,
-      extraReferenceAudioUrl,
       items: plannedUploads,
       configVersion: hostStatus.configVersion, lyrouterApiKey: options.lyrouterApiKey,
       beforeUpload: options.beforeUpload, onUploadProgress: options.onUploadProgress,
@@ -1033,7 +1131,7 @@ export async function prepareVideoReferences(options: {
   let lastFrame: PreparedVideoItem | undefined
   const referenceImages: PreparedVideoItem[] = []
   const inputReferences: PreparedVideoItem[] = []
-  let referenceAudio: PreparedVideoItem | undefined
+  const referenceAudios: PreparedVideoItem[] = []
 
   for (const slot of inspected) {
     let resolvedItem: PreparedVideoItem
@@ -1060,7 +1158,13 @@ export async function prepareVideoReferences(options: {
     else if (slot.desc.key === 'lastFrame') lastFrame = resolvedItem
     else if (slot.desc.key === 'referenceImage') referenceImages.push(resolvedItem)
     else if (slot.desc.key === 'inputReference') inputReferences.push(resolvedItem)
-    else if (slot.desc.key === 'referenceAudio') referenceAudio = resolvedItem
+    else if (slot.desc.key === 'referenceAudio') {
+      if (slot.mode === 'local') {
+        resolvedItem.durationMs = audioDurations[referenceAudios.length]
+        resolvedItem.sha256 = slot.local.sha256
+      }
+      referenceAudios.push(resolvedItem)
+    }
   }
 
   return {
@@ -1068,7 +1172,8 @@ export async function prepareVideoReferences(options: {
     lastFrame,
     referenceImages,
     inputReferences,
-    referenceAudio,
+    referenceAudios,
+    referenceAudio: referenceAudios[0],
     hostStatus,
   }
 }
@@ -1081,6 +1186,7 @@ export function enrichUpstreamReferenceError(
   },
 ): Error {
   if (!(err instanceof Error)) return new Error(redactSensitiveUrls(String(err)))
+  if (err instanceof ImageResultDownloadError) return err
   const apiErr = err instanceof LyRouterApiError ? err : undefined
   const code = apiErr?.code?.toLowerCase() ?? ''
   const raw = (apiErr?.rawMessage ?? err.message).toLowerCase()
@@ -1127,14 +1233,18 @@ export function shouldRetryWithImageHostOnUpstreamError(
     hasUnhostedLocals: boolean
   },
 ): boolean {
-  if (!(err instanceof LyRouterApiError) || !context.hasUnhostedLocals) return false
+  if (!(err instanceof LyRouterApiError) || err.phase !== 'submission' || !context.hasUnhostedLocals) return false
   if (context.hostStatus.uploadMode === 'data-uri-only') return false
   if (isGemini31FlashImageModel(context.model)) return false
 
-  const apiErr = err instanceof LyRouterApiError ? err : undefined
-  const status = apiErr?.status
-  const code = (apiErr?.code ?? '').toLowerCase()
-  const raw = (apiErr?.rawMessage ?? (err instanceof Error ? err.message : String(err))).toLowerCase()
+  const status = err.status
+  const code = (err.code ?? '').toLowerCase()
+  const raw = err.rawMessage.toLowerCase()
+
+  // Rehosting an inline image cannot repair a rejected reference video or audio.
+  if (videoReferenceProfile(context.model) && /input_reference|reference_(?:video|audio)|(?:video|audio)_url/i.test(
+    [err.param, code, raw].join(' '),
+  )) return false
 
   if (
     ['file_too_large', 'image_too_large', 'image_url_unsupported', 'invalid_image_dimensions'].includes(code) ||
@@ -1158,7 +1268,7 @@ export function shouldRetryWithImageHostOnUpstreamError(
     return true
   }
 
-  if (status === 400 || status === 422 || raw.includes('http 400') || raw.includes('http 422')) {
+  if (status === 400 || status === 422) {
     return (
       /base64\s+(?:is\s+)?not\s+(?:supported|allowed)/i.test(raw) ||
       /data[\s_-]*uri\s+(?:is\s+)?not\s+(?:supported|allowed)/i.test(raw) ||

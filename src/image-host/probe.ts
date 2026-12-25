@@ -132,18 +132,12 @@ export async function runHostConnectivityProbe(options: {
     })
 
     if (getRes.status >= 300 && getRes.status < 400) {
-      readStage = {
-        ok: false,
-        httpStatus: getRes.status,
-        errorCode: 'READ_REDIRECT_REJECTED',
-        message: `独立读取返回重定向 (HTTP ${getRes.status})，已停止测试。`,
-      }
       throw new HostAdapterError({
         provider,
         stage: 'read',
         errorCode: 'READ_REDIRECT_REJECTED',
         httpStatus: getRes.status,
-        message: readStage.message,
+        message: `独立读取返回重定向 (HTTP ${getRes.status})，已停止测试。`,
       })
     }
 
@@ -152,12 +146,6 @@ export async function runHostConnectivityProbe(options: {
         getRes.status === 403
           ? '文件已写入，但独立读取返回 403。请检查读取权限、签名有效期、域名和防盗链设置（无需开放整个桶）。'
           : `文件已写入，但独立无凭证读取失败 (HTTP ${getRes.status})。`
-      readStage = {
-        ok: false,
-        httpStatus: getRes.status,
-        errorCode: `READ_HTTP_${getRes.status}`,
-        message: hint,
-      }
       throw new HostAdapterError({
         provider,
         stage: 'read',
@@ -168,7 +156,26 @@ export async function runHostConnectivityProbe(options: {
     }
 
     const ct = (getRes.headers.get('content-type') || '').toLowerCase()
-    const arrayBuf = await getRes.arrayBuffer()
+    let arrayBuf: ArrayBuffer
+    try {
+      arrayBuf = await getRes.arrayBuffer()
+    } catch (err) {
+      // A response can end mid-body after the server has already returned HTTP 200.
+      if (!(err instanceof TypeError)) throw err
+      throw new HostAdapterError({
+        provider,
+        stage: 'read',
+        errorCode: 'READ_INCOMPLETE',
+        message: '未能完整读取测试图片，请检查网络或素材服务后重试。',
+      })
+    }
+    readStage = {
+      ok: true,
+      httpStatus: getRes.status,
+      message: `独立无凭证 GET 读取成功 (${arrayBuf.byteLength} B)`,
+    }
+
+    // Stage 3: Verify size, content type, PNG magic header, and SHA-256 (for cloud object storage)
     if (arrayBuf.byteLength > PROBE_READ_MAX_BYTES) {
       throw new HostAdapterError({
         provider,
@@ -178,39 +185,22 @@ export async function runHostConnectivityProbe(options: {
       })
     }
     const readBytes = Buffer.from(arrayBuf)
-    readStage = {
-      ok: true,
-      httpStatus: getRes.status,
-      message: `独立无凭证 GET 读取成功 (${readBytes.byteLength} B)`,
-    }
-
-    // Stage 3: Verify content type, PNG magic header, and SHA-256 (for cloud object storage)
     if (ct.includes('text/html') || /^\s*<!doctype\s+html|^\s*<html/i.test(readBytes.toString('utf8', 0, 64))) {
-      verifyStage = {
-        ok: false,
-        errorCode: 'VERIFY_HTML_BODY',
-        message: '链接返回了 HTML 网页而非图片内容，已停止提交模型。',
-      }
       throw new HostAdapterError({
         provider,
         stage: 'verify',
         errorCode: 'VERIFY_HTML_BODY',
-        message: verifyStage.message,
+        message: '链接返回了 HTML 网页而非图片内容，已停止提交模型。',
       })
     }
 
     const sniffedExt = sniffImageExtension(readBytes)
     if (sniffedExt !== 'png') {
-      verifyStage = {
-        ok: false,
-        errorCode: 'VERIFY_INVALID_IMAGE',
-        message: `读取内容不是可解码的 PNG 图片（检测到 ${sniffedExt || '非图片'}，Content-Type: ${ct || '未知'}）。`,
-      }
       throw new HostAdapterError({
         provider,
         stage: 'verify',
         errorCode: 'VERIFY_INVALID_IMAGE',
-        message: verifyStage.message,
+        message: `读取内容不是可解码的 PNG 图片（检测到 ${sniffedExt || '非图片'}，Content-Type: ${ct || '未知'}）。`,
       })
     }
 
@@ -219,16 +209,11 @@ export async function runHostConnectivityProbe(options: {
     if (isObjectStorage) {
       const readHash = createHash('sha256').update(readBytes).digest('hex')
       if (readHash !== SYNTHETIC_PNG_SHA256) {
-        verifyStage = {
-          ok: false,
-          errorCode: 'VERIFY_HASH_MISMATCH',
-          message: '对象存储读回的字节与原始上传文件 SHA-256 不一致，请检查域名/代理重写设置。',
-        }
         throw new HostAdapterError({
           provider,
           stage: 'verify',
           errorCode: 'VERIFY_HASH_MISMATCH',
-          message: verifyStage.message,
+          message: '对象存储读回的字节与原始上传文件 SHA-256 不一致，请检查域名/代理重写设置。',
         })
       }
     }
@@ -239,38 +224,19 @@ export async function runHostConnectivityProbe(options: {
     }
   } catch (err) {
     const cleanMsg = redactSensitiveUrls(err instanceof Error ? err.message : String(err))
-    if (err instanceof HostAdapterError) {
-      primaryErrorCode = err.errorCode
-      primaryErrorMessage = cleanMsg
-      if (err.stage === 'upload' || err.stage === 'config') {
-        uploadStage = {
-          ok: false,
-          httpStatus: err.httpStatus,
-          errorCode: err.errorCode,
-          message: cleanMsg,
-        }
-      } else if (err.stage === 'read' && !readStage.errorCode) {
-        readStage = {
-          ok: false,
-          httpStatus: err.httpStatus,
-          errorCode: err.errorCode,
-          message: cleanMsg,
-        }
-      } else if (err.stage === 'verify' && !verifyStage.errorCode) {
-        verifyStage = {
-          ok: false,
-          httpStatus: err.httpStatus,
-          errorCode: err.errorCode,
-          message: cleanMsg,
-        }
-      }
-    } else {
-      primaryErrorCode = 'PROBE_FAILED'
-      primaryErrorMessage = cleanMsg
-      if (!uploadStage.ok) {
-        uploadStage = { ok: false, errorCode: 'PROBE_FAILED', message: cleanMsg }
-      }
+    primaryErrorCode = err instanceof HostAdapterError ? err.errorCode : 'PROBE_FAILED'
+    primaryErrorMessage = cleanMsg
+    const failure: ProbeStageResult = {
+      ok: false,
+      httpStatus: err instanceof HostAdapterError ? err.httpStatus : undefined,
+      errorCode: primaryErrorCode,
+      message: cleanMsg,
     }
+    // Signing, fetch and response-body errors belong to the first unfinished stage.
+    // Only the stages after that one should retain their skipped defaults.
+    if (!uploadStage.ok) uploadStage = failure
+    else if (!readStage.ok) readStage = failure
+    else verifyStage = failure
   } finally {
     // Stage 4: Cleanup ONLY this probe object (never masks upload/read/verify errors!)
     if (uploadedObj && adapter.capabilities.canDelete && adapter.remove) {

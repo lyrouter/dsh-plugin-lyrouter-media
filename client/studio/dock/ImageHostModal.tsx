@@ -1,7 +1,9 @@
+import { describeStudioError } from '../../../src/studio-error.js'
 import React, { useState } from 'react'
 import {
-  AlertTriangle,
+  Info,
   CheckCircle2,
+  CircleMinus,
   Copy,
   PlugZap,
   Save,
@@ -14,6 +16,30 @@ import { api } from '../api.js'
 import type { HostProbeResult, StudioStatusResponse } from '../types.js'
 
 type HostProvider = StudioStatusResponse['imageHost']['provider']
+
+export function hostSummary(status: StudioStatusResponse['imageHost'] | undefined, compact: boolean) {
+  const fallback = compact ? '托管' : '素材托管'
+  if (!status) return { text: fallback, description: '正在读取参考素材托管配置', tone: '' }
+  const { provider, uploadMode, configured, migrationNotice } = status
+  const official = provider === 'lyrouter-assets'
+  const service = official ? 'LYRouter 官方素材库' : provider === 'none' ? '不使用托管' : `自有存储 ${provider.toUpperCase()}`
+  const mode = provider === 'none' || uploadMode === 'data-uri-only' ? '仅直传'
+    : uploadMode === 'always-host' ? '始终托管' : '智能自动'
+  const warning = migrationNotice ? '托管已停用，请检查配置'
+    : !configured && mode !== '仅直传' ? (official ? '待配置密钥' : '配置不完整') : ''
+  const description = [service, mode, warning].filter(Boolean).join(' · ')
+  const text = warning ? (compact ? '待配置' : '托管待配置')
+    : official ? (uploadMode === 'auto' ? fallback : mode)
+    : provider === 'none' ? mode
+    : compact || uploadMode === 'auto' ? provider.toUpperCase() : `${provider.toUpperCase()} · ${mode}`
+  return { text, description, tone: warning ? 'warn' : configured ? 'ok' : '' }
+}
+
+const stageStyles = {
+  skipped: { Icon: CircleMinus, color: '#a8b1c1', iconColor: 'currentColor' },
+  success: { Icon: CheckCircle2, color: '#a7f3d0', iconColor: '#34d399' },
+  error: { Icon: XCircle, color: '#fecaca', iconColor: '#f87171' },
+}
 
 interface Props {
   status?: StudioStatusResponse['imageHost']
@@ -178,24 +204,31 @@ export function ImageHostModal({
   const renderStageRow = (
     label: string,
     stage: HostProbeResult['upload'],
-  ) => (
-    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5 }}>
-      {stage.ok ? (
-        <CheckCircle2 size={13} color="#34d399" style={{ marginTop: 2, flexShrink: 0 }} />
-      ) : (
-        <XCircle size={13} color="#f87171" style={{ marginTop: 2, flexShrink: 0 }} />
-      )}
-      <span>
-        <strong>{label}：</strong>
-        {stage.message}
-      </span>
-    </div>
-  )
+  ) => {
+    // A skipped cleanup can have ok=true, while a skipped read has ok=false.
+    const state = stage.skipped ? 'skipped' : stage.ok ? 'success' : 'error'
+    const { Icon, color, iconColor } = stageStyles[state]
+    const message = state === 'error'
+      ? describeStudioError(stage, { host: true, status: stage.httpStatus }).message
+      : stage.message
+    return (
+      <div
+        data-stage-status={state}
+        style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, color }}
+      >
+        <Icon aria-hidden="true" size={13} color={iconColor} style={{ marginTop: 2, flexShrink: 0 }} />
+        <span>
+          <strong>{label}：</strong>
+          {state === 'skipped' ? (message ? `已跳过（${message}）` : '已跳过') : message}
+        </span>
+      </div>
+    )
+  }
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <form
-        className="modal-card"
+        className="modal-card host-settings"
         style={{ width: 'min(560px, 96vw)', maxHeight: '90vh', overflowY: 'auto' }}
         onClick={e => e.stopPropagation()}
         onSubmit={handleSubmit}
@@ -205,16 +238,21 @@ export function ImageHostModal({
             <ShieldCheck size={17} color="#818cf8" />
             参考素材托管
           </span>
-          <button type="button" className="mini-btn" onClick={onClose}>
+          <button type="button" className="mini-btn" aria-label="关闭参考素材托管" onClick={onClose}>
             <X size={13} />
           </button>
         </div>
 
         <div className="callout-box">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, marginBottom: 4 }}>
-            <AlertTriangle size={14} /> 什么时候需要托管？
+            <Info size={14} /> 参考图如何提交？
           </div>
-          参考图按整组提交。合计超过 12 MiB、组内已有链接或模型要求链接时，智能自动会将需要托管的素材上传到所选服务。仅支持直传的模型除外。生成时才处理选中的素材。
+          {provider === 'none' || uploadMode === 'data-uri-only'
+            ? '仅直传，不上传到托管服务。模型要求链接时，请提供 HTTPS 链接或启用托管。'
+            : uploadMode === 'always-host'
+              ? '模型支持链接时，先托管本地图片，再整组以 HTTPS 链接提交。仅支持直传的模型仍直传。'
+              : '优先整组直传。本地参考图原始大小合计超过 12 MiB、组内已有 HTTPS 链接或模型要求链接时，自动托管需要上传的本地图片。仅支持直传的模型除外。'}
+          <div>已有链接不重复上传。视频、音频和蒙版按各自规则处理。</div>
           {triggeredLocalPaths && triggeredLocalPaths.length > 0 && (
             <div style={{ marginTop: 6, fontSize: 11.5 }}>
               当前涉及文件：<code>{triggeredLocalPaths.join(', ')}</code>
@@ -262,15 +300,16 @@ export function ImageHostModal({
           </div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <div className="host-fields">
           <div className="field-card">
-            <label className="field-label">托管服务</label>
+            <label className="field-label" htmlFor="image-host-provider">托管服务</label>
             <select
+              id="image-host-provider"
               className="field-select"
               value={provider}
               onChange={e => handleSwitchProvider(e.target.value as HostProvider)}
             >
-              <option value="none">直接提交给模型，不使用图床</option>
+              <option value="none">不使用托管</option>
               <option value="oss">阿里云 OSS（私有桶限时签名）</option>
               <option value="cos">腾讯云 COS（私有桶限时签名）</option>
               <option value="r2">Cloudflare R2</option>
@@ -281,24 +320,32 @@ export function ImageHostModal({
           </div>
 
           <div className="field-card">
-            <label className="field-label">本地参考素材策略</label>
+            <label className="field-label" htmlFor="image-host-mode">本地参考素材策略</label>
             <select
+              id="image-host-mode"
               className="field-select"
               value={uploadMode}
               onChange={e => setUploadMode(e.target.value as typeof uploadMode)}
             >
-              <option value="auto">智能自动（支持直传优先直传，必要时托管）</option>
-              <option value="always-host">始终先上传托管再提交模型</option>
-              <option value="data-uri-only">仅直传，不使用图床</option>
+              <option value="auto">智能自动（默认）</option>
+              <option value="always-host">始终托管</option>
+              <option value="data-uri-only">仅直传</option>
             </select>
           </div>
         </div>
 
-        {provider === 'lyrouter-assets' && <p className="field-hint">复用 LYRouter API Key。测试连接会上传一张合成图，占用一次免费素材上传额度。有效签名链接可被持有者读取。</p>}
+        {provider !== 'none' && (
+          <p className="field-hint">
+            {provider === 'lyrouter-assets'
+              ? '复用 LYRouter API Key。测试连接会上传一张合成图，占用一次免费素材上传额度。'
+              : '测试连接会上传一张合成图至所选服务。'}
+            有效签名链接可被持有者读取。
+          </p>
+        )}
 
         {/* Alibaba Cloud OSS Form */}
         {provider === 'oss' && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="host-fields">
             <div className="field-card">
               <label className="field-label">Bucket 名称</label>
               <input
@@ -385,7 +432,7 @@ export function ImageHostModal({
 
         {/* Tencent Cloud COS Form */}
         {provider === 'cos' && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="host-fields">
             <div className="field-card">
               <label className="field-label">完整桶名（含 APPID）</label>
               <input
@@ -463,7 +510,7 @@ export function ImageHostModal({
 
         {/* Cloudflare R2 / AWS S3 Form */}
         {(provider === 'r2' || provider === 's3') && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="host-fields">
             <div className="field-card" style={{ gridColumn: '1 / -1' }}>
               <label className="field-label">
                 {provider === 'r2'
@@ -576,7 +623,7 @@ export function ImageHostModal({
 
         {/* Custom Multipart Webhook Form */}
         {provider === 'webhook' && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="host-fields">
             <div className="field-card" style={{ gridColumn: '1 / -1' }}>
               <label className="field-label">自定义 Multipart 上传接口 URL</label>
               <input
@@ -651,7 +698,7 @@ export function ImageHostModal({
             {renderStageRow('3. 内容校验', probeResult.verify)}
             {renderStageRow('4. 测试清理', probeResult.cleanup)}
             <div style={{ fontSize: 11.5, color: '#cbd5e1', marginTop: 2 }}>
-              {probeResult.summary}
+              {probeResult.ok ? probeResult.summary : '请根据上方提示检查托管配置后重新测试。'}
             </div>
           </div>
         )}
@@ -664,7 +711,7 @@ export function ImageHostModal({
             className="icon-btn"
             onClick={() => onCopyAgentGuidance(triggeredLocalPaths)}
           >
-            <Copy size={13} /> 复制指令给左侧 Agent
+            <Copy size={13} /> 复制指令给 Agent
           </button>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>

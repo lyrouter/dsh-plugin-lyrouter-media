@@ -1,4 +1,7 @@
-import { buildEnhancementInstruction, parseEnhancedPromptResponse, PRESET_LABELS, resolvePromptEnhancePreset, type PromptEnhanceContext } from './prompt-enhance.js'
+import {
+  buildEnhancementInstruction, ENHANCEMENT_MAX_TOKENS, parseEnhancedPromptResponse,
+  PRESET_LABELS, readEnhancementContent, resolvePromptEnhancePreset, type PromptEnhanceContext,
+} from './prompt-enhance.js'
 export { parseEnhancedPromptResponse, PRESET_LABELS, resolvePromptEnhancePreset } from './prompt-enhance.js'
 export type { PromptEnhancePreset } from './prompt-enhance.js'
 import { readFileSync } from 'node:fs'
@@ -6,21 +9,32 @@ import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { assertLyRouterAuthorizedUrl, type ResolvedLyRouterEndpoint } from './auth.js'
 import type { LyRouterMediaConfig } from './config.js'
+import { resolveImageDimensions } from './image-dimensions.js'
+import { hasVideoDimensionContract, resolveVideoDimensions, videoSourceMode, videoTaskType } from './video-dimensions.js'
 import {
+  QWEN_IMAGE_3,
+  seedance26Profile,
+  videoReferenceProfile,
   buildMergedPayload,
+  canvasOptions,
   applyWatermark,
-  normalizeLegacyGemini21x9Size,
-  resolveDimensionApiPatch,
+  hasImageDimensionContract,
+  imageDimensionMode,
+  normalizePixels,
   resolveModelDimensionConfig,
   resolveModelParamProfile,
   type ModelParamProfile,
+  type CanvasOptions,
 } from './param-profiles.js'
 import {
   inferImageMimeFromUrlOrDataUri,
   isGemini31FlashImageModel,
   isGeminiUrlCapableEditModel,
+  ImageResultDownloadError,
   LyRouterApiError,
   ReferenceContractError,
+  orderedReferences,
+  singleOrList,
   validateImageEditPreFlight,
   validateVideoReferencePreFlight,
 } from './reference-contract.js'
@@ -114,6 +128,7 @@ export interface EditImageInput {
 }
 
 export interface SavedImageResult {
+  submittedParams?: CanvasOptions
   filePaths: string[]
   model: string
   revisedPrompt?: string
@@ -131,11 +146,11 @@ export interface SubmitVideoInput {
   lastFrame?: string
   /** Legacy single subject/style reference image (preserved for backwards compatibility). */
   referenceImage?: string
-  /** Ordered multiple subject/style reference images (up to 4-10 depending on video model). */
+  /** Ordered subject/style reference images. Limits depend on the video model. */
   referenceImages?: string[]
-  /** Supports a single reference video/image URL or an array of up to 10 reference videos (e.g. HappyWan). */
+  /** Ordered reference video URLs or a single video URL. */
   inputReference?: string | string[]
-  referenceAudio?: string
+  referenceAudio?: string | string[]
   generateAudio?: boolean
   returnLastFrame?: boolean
   seed?: number
@@ -160,6 +175,7 @@ export class VideoDownloadError extends Error {
 }
 
 export interface VideoTaskState {
+  submittedParams?: CanvasOptions
   id: string
   status: string
   model?: string
@@ -239,7 +255,7 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-async function formatHttpError(res: Response, action: string): Promise<LyRouterApiError> {
+async function formatHttpError(res: Response, action: string, phase: LyRouterApiError['phase'] = 'request'): Promise<LyRouterApiError> {
   let code: string | undefined
   let param: string | undefined
   let rawMessage = ''
@@ -275,6 +291,7 @@ async function formatHttpError(res: Response, action: string): Promise<LyRouterA
   const paramTag = param ? ` (field: ${param})` : ''
   const detail = `${codeTag}${rawMessage || res.statusText}${paramTag}`
   return new LyRouterApiError({
+    phase,
     status: res.status,
     code,
     param,
@@ -336,25 +353,42 @@ function parseVideoTaskState(payload: Record<string, unknown>): VideoTaskState {
   }
 }
 
-const PROTECTED_IMAGE_EDIT_EXTRA_KEYS = new Set(['image', 'images', 'mask'])
-
-function imageExtrasForMerge(
-  extra: Record<string, unknown> | undefined,
-  resolvedSize: string | undefined,
-  stripStructuredAssetKeys = false,
-): Record<string, unknown> | undefined {
-  if (!extra) return extra
-  const dropSize = Boolean(resolvedSize) && Object.hasOwn(extra, 'size')
-  const hasProtected =
-    stripStructuredAssetKeys &&
-    Object.keys(extra).some(k => PROTECTED_IMAGE_EDIT_EXTRA_KEYS.has(k))
-  if (!dropSize && !hasProtected) return extra
-  const rest = { ...extra }
-  if (dropSize) delete rest.size
-  if (stripStructuredAssetKeys) {
-    for (const k of PROTECTED_IMAGE_EDIT_EXTRA_KEYS) delete rest[k]
+function imageRequestFields(model: string, input: GenerateImageInput | EditImageInput) {
+  const editing = 'image' in input
+  const { image, images, mask, ...extraParams } = input.extraParams ?? {}
+  if (!hasImageDimensionContract(model)) {
+    const dimensions = resolveImageDimensions(model, {
+      ...extraParams, size: input.size, aspect_ratio: input.aspectRatio,
+    }, editing)
+    if (dimensions.size) delete extraParams.size
+    return { dimensions, extraParams }
   }
-  return rest
+  const hasMask = editing && Boolean(input.mask?.trim())
+  const mode = imageDimensionMode(model, extraParams, hasMask)
+  const normalize = (value: unknown) => typeof value === 'string'
+    ? normalizePixels(value) ?? value.trim().toLowerCase() : undefined
+  for (const [key, explicit] of [['size', input.size], ['aspect_ratio', input.aspectRatio]] as const) {
+    if (mode === 'mask' || (mode && key === 'aspect_ratio')) continue
+    const extra = extraParams[key]
+    if (explicit == null || extra == null || explicit === extra) continue
+    if (normalize(explicit) !== normalize(extra)) {
+      throw new ReferenceContractError(`扩展 JSON 中的 ${key} 与输入参数冲突，请只保留一处设置。`)
+    }
+  }
+  const params = {
+    ...input.extraParams,
+    size: input.size ?? input.extraParams?.size,
+    aspect_ratio: input.aspectRatio ?? input.extraParams?.aspect_ratio,
+    n: !editing && input.n != null ? input.n : input.extraParams?.n,
+  }
+  const dimensions = resolveImageDimensions(model, params, editing, hasMask)
+  // Never let advanced JSON reintroduce suppressed dimensions or replace prepared assets.
+  delete extraParams.size
+  delete extraParams.resolution
+  delete extraParams.aspect_ratio
+  delete extraParams.ratio
+  delete extraParams.area
+  return { dimensions, extraParams, mode }
 }
 
 const CONSUMED_VIDEO_EXTRA_KEYS = new Set([
@@ -389,6 +423,18 @@ export class VideoTaskTerminalError extends Error {
   readonly code = 'VIDEO_TASK_TERMINAL_FAILED' as const
   readonly taskId: string
   readonly status: string
+
+  // Keep the business code for failed cards even if the provider's message is just "failed".
+  // The raw query result and the remote task status are unchanged.
+  static fromState(state: VideoTaskState, taskId = state.id): VideoTaskTerminalError {
+    const error = state.raw?.error
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+    const tag = (typeof code === 'string' || typeof code === 'number') && /^[\w.-]{1,64}$/.test(String(code))
+      ? `[${code}]` : ''
+    const detail = state.errorMessage ?? ''
+    return new VideoTaskTerminalError(taskId, state.status,
+      tag && !detail.startsWith(tag) ? `${tag} ${detail}`.trim() : detail)
+  }
 
   constructor(taskId: string, status: string, detail?: string) {
     super(
@@ -570,7 +616,7 @@ export class LyRouterClient {
           { role: 'user', content: vision ? contentParts : textOnly },
         ],
         temperature: 0.7,
-        max_tokens: 400,
+        max_tokens: ENHANCEMENT_MAX_TOKENS,
       }),
       signal: withTimeoutSignal(signal, 45_000),
     })
@@ -584,9 +630,9 @@ export class LyRouterClient {
       }
     }
     if (!res.ok) throw await formatHttpError(res, `POST /chat/completions (prompt-enhance, model=${modelId})`)
-    const body = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
+    const content = readEnhancementContent(await res.json())
     const preset = resolvePromptEnhancePreset(options.preset)
-    const parsed = parseEnhancedPromptResponse(body.choices?.[0]?.message?.content ?? '',
+    const parsed = parseEnhancedPromptResponse(content,
       preset === 'auto' ? undefined : PRESET_LABELS[preset])
     if (!parsed.enhancedPrompt) throw new Error('文本模型未返回有效的优化提示词内容。')
     // If the model omitted a user-supplied tag, keep the original instruction containing it.
@@ -635,6 +681,11 @@ export class LyRouterClient {
   }
 
   private async lookupSupportedParams(modelId: string, signal?: AbortSignal): Promise<readonly string[] | undefined> {
+    // The catalog controls discovery. A transient lookup failure must not disable filtering.
+    const video = hasVideoDimensionContract(modelId)
+    if (video || hasImageDimensionContract(modelId)) {
+      return resolveModelParamProfile({ id: modelId, output_modalities: [video ? 'video' : 'image'] }).supportedParams
+    }
     try {
       const models = await this.listMediaModels('all', signal)
       const found = models.find(m => m.id === modelId)
@@ -730,14 +781,23 @@ export class LyRouterClient {
         }
 
         // Download external image URL WITHOUT forwarding LYRouter API key.
-        const imgRes = await fetch(item.url, {
-          method: 'GET',
-          signal: withTimeoutSignal(signal, 120_000),
-        })
-        if (!imgRes.ok) {
-          throw await formatHttpError(imgRes, `下载第 ${i + 1} 张生成图片`)
+        let imgRes: Response
+        let buf: Buffer
+        try {
+          imgRes = await fetch(item.url, {
+            method: 'GET',
+            signal: withTimeoutSignal(signal, 120_000),
+          })
+          if (!imgRes.ok) {
+            await imgRes.body?.cancel().catch(() => {})
+            throw new ImageResultDownloadError(i + 1, imgRes.status)
+          }
+          buf = Buffer.from(await imgRes.arrayBuffer())
+        } catch (err) {
+          signal?.throwIfAborted()
+          if (err instanceof ImageResultDownloadError) throw err
+          throw new ImageResultDownloadError(i + 1)
         }
-        const buf = Buffer.from(await imgRes.arrayBuffer())
         let validated: { ext: string; mime: string }
         try {
           validated = validateImageBuffer(buf, imgRes.headers.get('content-type'))
@@ -770,37 +830,12 @@ export class LyRouterClient {
   async generateImage(input: GenerateImageInput, signal?: AbortSignal): Promise<SavedImageResult> {
     const startedAt = Date.now()
     const model = input.model?.trim() || this.config.defaultImageModel
+    if (model === QWEN_IMAGE_3 && !input.prompt?.trim()) throw new ReferenceContractError('Qwen Image 3.0 需要生图提示词。')
     const lower = model.toLowerCase()
     const knownSupportedParams = await this.lookupSupportedParams(model, signal)
     const dimConfig = resolveModelDimensionConfig(model, false)
 
-    // Normalize size / aspect_ratio / area according to official model contract
-    let resolvedSize = normalizeLegacyGemini21x9Size(model, input.size, input.extraParams)
-    let resolvedAspectRatio = input.aspectRatio
-    let resolvedArea =
-      typeof input.extraParams?.area === 'string' && input.extraParams.area.trim()
-        ? input.extraParams.area.trim()
-        : undefined
-
-    // If caller (e.g. chat Agent) passed aspectRatio to a size-encoded model (Seedream / Gemini 3 / GPT-Image),
-    // translate it into a compliant pixel `size`.
-    if (
-      resolvedAspectRatio &&
-      (dimConfig.mode === 'size-pixels-or-tier' || dimConfig.mode === 'size-pixels-only')
-    ) {
-      const isPixel = resolvedSize ? /^\d+x\d+$/i.test(resolvedSize) : false
-      if (!isPixel) {
-        const patch = resolveDimensionApiPatch(dimConfig, resolvedAspectRatio, resolvedSize)
-        if (patch.size) resolvedSize = patch.size
-      }
-      resolvedAspectRatio = undefined
-    }
-
-    if (lower.includes('gemini-nano-banana-3') && input.extraParams?.task === 'UPSCALE') {
-      throw new Error(
-        'Nano Banana 3 的「高清超分」需要一张参考图。要直接用文字生成 8K 图片，请切回「常规生成」。',
-      )
-    }
+    const { dimensions, extraParams } = imageRequestFields(model, input)
 
     // Pure text-to-image `/v1/images/generations` must never leak edit-only asset fields from extraParams
     const forbiddenKeys = new Set<string>(['mask', 'image', 'images'])
@@ -814,15 +849,6 @@ export class LyRouterClient {
       // OpenAPI: Seedream does not support `n` or `aspect_ratio`; max tier is 2K (no 4K)
       forbiddenKeys.add('n')
       forbiddenKeys.add('aspect_ratio')
-      if (resolvedSize?.toUpperCase() === '4K') resolvedSize = '2K'
-    }
-    if (lower.includes('minimax-h3-image')) {
-      // OpenAPI: MiniMax H3 Image `size` is mutually exclusive with `aspect_ratio` + `area`
-      if (resolvedAspectRatio || resolvedArea) {
-        forbiddenKeys.add('size')
-        resolvedSize = undefined
-        if (!resolvedArea) resolvedArea = '4K'
-      }
     }
 
     const resolvedQuality =
@@ -834,18 +860,20 @@ export class LyRouterClient {
       basePayload: {
         model,
         prompt: input.prompt,
-        size: resolvedSize,
-        aspect_ratio: resolvedAspectRatio,
-        area: resolvedArea,
+        ...dimensions,
         quality: resolvedQuality,
         n: typeof input.n === 'number' && input.n > 0 ? input.n : undefined,
         watermark: typeof input.watermark === 'boolean' ? input.watermark : undefined,
       },
       knownSupportedParams,
-      extraParams: imageExtrasForMerge(input.extraParams, resolvedSize, true),
+      extraParams,
       forbiddenKeys,
     })
 
+    if (model === QWEN_IMAGE_3) {
+      if (input.n != null) payload.n = input.n
+      payload.prompt = input.prompt
+    }
     applyWatermark(payload, model, false, input.watermark, input.extraParams, knownSupportedParams)
     checkResolutionTier(model, payload, dimConfig)
     await this.beforeSubmit?.()
@@ -858,7 +886,7 @@ export class LyRouterClient {
     })
 
     if (!res.ok) {
-      throw await formatHttpError(res, `POST /images/generations (model=${model})`)
+      throw await formatHttpError(res, `POST /images/generations (model=${model})`, 'submission')
     }
 
     const body = (await res.json()) as { data?: Array<Record<string, unknown>> }
@@ -873,6 +901,7 @@ export class LyRouterClient {
 
     return {
       filePaths: saved.filePaths,
+      submittedParams: canvasOptions(payload, hasImageDimensionContract(model) ? undefined : knownSupportedParams),
       model,
       revisedPrompt: saved.revisedPrompt,
       elapsedMs: Date.now() - startedAt,
@@ -882,10 +911,12 @@ export class LyRouterClient {
   async editImage(input: EditImageInput, signal?: AbortSignal): Promise<SavedImageResult> {
     const startedAt = Date.now()
     const model = input.model?.trim() || this.config.defaultEditModel
+    if (model === QWEN_IMAGE_3 && !input.prompt?.trim()) throw new ReferenceContractError('Qwen Image 3.0 需要改图提示词。')
     const lower = model.toLowerCase()
     const allModels = await this.listMediaModels('all', signal).catch(() => [] as LyRouterModelItem[])
     const modelMeta = allModels.find(m => m.id === model)
-    const profile = modelMeta ? resolveModelParamProfile(modelMeta) : undefined
+    const profile = modelMeta || hasImageDimensionContract(model)
+      ? resolveModelParamProfile(modelMeta ?? { id: model, output_modalities: ['image'] }) : undefined
     const knownSupportedParams =
       profile && profile.supportedParams.length > 0 ? profile.supportedParams : undefined
     const apis = modelMeta?.api_types ?? []
@@ -893,13 +924,14 @@ export class LyRouterClient {
 
     // Volcengine Seedream models accept reference `image` via `POST /v1/images/generations`.
     const useGenerationsEndpoint =
-      !apis.includes('images_edits') &&
+      model !== QWEN_IMAGE_3 && !apis.includes('images_edits') &&
       (apis.includes('images_generations') ||
         apis.includes('images') ||
         lower.includes('seedream'))
 
     const targetPath = useGenerationsEndpoint ? '/images/generations' : '/images/edits'
-    const allRefImages = [input.image, ...(input.extraImages ?? [])].filter(Boolean)
+    const sources = [input.image, ...(input.extraImages ?? [])]
+    const allRefImages = model === QWEN_IMAGE_3 ? sources : sources.filter(Boolean)
 
     // Pre-flight contract validation (role, count, mask rules, Gemini 3.1 Flash URL guard, etc.)
     validateImageEditPreFlight({
@@ -912,7 +944,7 @@ export class LyRouterClient {
     })
 
     // LYRouter image field selection (`image` vs `images` are mutually exclusive):
-    // 1. Seedream (`/images/generations`), Gemini 3.1 Flash, Qwen Image 2.0 -> top-level `image` (single or string[])
+    // 1. Seedream (`/images/generations`), Gemini 3.1 Flash, Qwen Image -> top-level `image` (single or string[])
     // 2. Nano Banana 3 / 2.1, Gemini 3 Pro -> inline `data:` MUST use `image` (single or string[]); HTTPS URLs MUST use `images: [{ image_url, mime_type? }]` (never mix!)
     // 3. MiniMax H3 Image & OpenAI GPT-Image JSON -> `images: [{ image_url }]` (strictly NO `mime_type` — OpenAI rejects `images[0].mime_type` with 400 unknown_parameter!)
     let useImagesObjectArray = false
@@ -961,25 +993,7 @@ export class LyRouterClient {
         })
       : undefined
 
-    let resolvedSize = normalizeLegacyGemini21x9Size(model, input.size, input.extraParams)
-    let resolvedAspectRatio = input.aspectRatio
-    let resolvedArea =
-      typeof input.extraParams?.area === 'string' && input.extraParams.area.trim()
-        ? input.extraParams.area.trim()
-        : undefined
-    const taskVal = typeof input.extraParams?.task === 'string' ? input.extraParams.task.trim() : undefined
-
-    if (
-      resolvedAspectRatio &&
-      (dimConfig.mode === 'size-pixels-or-tier' || dimConfig.mode === 'size-pixels-only')
-    ) {
-      const isPixel = resolvedSize ? /^\d+x\d+$/i.test(resolvedSize) : false
-      if (!isPixel) {
-        const patch = resolveDimensionApiPatch(dimConfig, resolvedAspectRatio, resolvedSize)
-        if (patch.size) resolvedSize = patch.size
-      }
-      resolvedAspectRatio = undefined
-    }
+    const { dimensions, extraParams, mode } = imageRequestFields(model, input)
 
     const forbiddenKeys = new Set<string>()
     if (useImagesObjectArray) forbiddenKeys.add('image')
@@ -994,25 +1008,11 @@ export class LyRouterClient {
     if (lower.includes('seedream')) {
       forbiddenKeys.add('n')
       forbiddenKeys.add('aspect_ratio')
-      if (resolvedSize?.toUpperCase() === '4K') resolvedSize = '2K'
     }
-    if (lower.includes('minimax-h3-image') && (resolvedAspectRatio || resolvedArea)) {
-      forbiddenKeys.add('size')
-      resolvedSize = undefined
-    }
-    if (lower.includes('gemini-nano-banana-3')) {
-      if (taskVal === 'UPSCALE') {
-        // OpenAPI: UPSCALE must omit `prompt` and `aspect_ratio`
-        forbiddenKeys.add('prompt')
-        forbiddenKeys.add('aspect_ratio')
-        resolvedAspectRatio = undefined
-      }
-      if (input.mask) {
-        // Mask mode ignores aspect_ratio and rejects 4K/8K & task mode
-        forbiddenKeys.add('aspect_ratio')
-        forbiddenKeys.add('task')
-        resolvedAspectRatio = undefined
-      }
+    if (mode === 'mask') forbiddenKeys.add('task')
+    if (mode === 'upscale') {
+      forbiddenKeys.add('prompt')
+      extraParams.task = 'UPSCALE'
     }
 
     const resolvedQuality =
@@ -1028,20 +1028,21 @@ export class LyRouterClient {
     const payload = buildMergedPayload({
       basePayload: {
         model,
-        prompt: taskVal === 'UPSCALE' ? undefined : input.prompt,
+        prompt: input.prompt,
         image: imageField,
         images: imagesField,
         mask: formattedMask,
-        size: resolvedSize,
-        aspect_ratio: resolvedAspectRatio,
-        area: resolvedArea,
+        ...dimensions,
         quality: resolvedQuality,
       },
       knownSupportedParams,
-      extraParams: imageExtrasForMerge(input.extraParams, resolvedSize, true),
+      extraParams,
       forbiddenKeys,
     })
 
+    if (model === QWEN_IMAGE_3) {
+      payload.prompt = input.prompt
+    }
     applyWatermark(payload, model, false, undefined, input.extraParams, knownSupportedParams)
     assertImageGroupTransport(allRefImages)
     const actualImages = Array.isArray(payload.images)
@@ -1059,10 +1060,10 @@ export class LyRouterClient {
     })
 
     if (!res.ok) {
-      const baseErr = await formatHttpError(res, `POST ${targetPath} (model=${model})`)
+      const baseErr = await formatHttpError(res, `POST ${targetPath} (model=${model})`, 'submission')
       if (
         lower.includes('gemini-nano-banana-3') &&
-        resolvedSize?.toUpperCase() === '8K' &&
+        dimensions.size === '8K' &&
         res.status === 400
       ) {
         throw new Error(
@@ -1084,6 +1085,7 @@ export class LyRouterClient {
 
     return {
       filePaths: saved.filePaths,
+      submittedParams: canvasOptions(payload, hasImageDimensionContract(model) ? undefined : knownSupportedParams),
       model,
       revisedPrompt: saved.revisedPrompt,
       elapsedMs: Date.now() - startedAt,
@@ -1096,60 +1098,35 @@ export class LyRouterClient {
     const knownSupportedParams = await this.lookupSupportedParams(model, signal)
     const dimConfig = resolveModelDimensionConfig(model, true)
 
-    const extraRefImgRaw = input.extraParams?.reference_image
-    const fallbackExtraRefImages =
-      typeof extraRefImgRaw === 'string' && extraRefImgRaw.trim()
-        ? [extraRefImgRaw.trim()]
-        : Array.isArray(extraRefImgRaw)
-          ? extraRefImgRaw
-              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-              .map(x => x.trim())
-          : []
-    const orderedReferenceImages =
-      input.referenceImages && input.referenceImages.length > 0
-        ? input.referenceImages.filter(Boolean)
-        : input.referenceImage
-          ? [input.referenceImage]
-          : fallbackExtraRefImages
-    const extraInputRefRaw = input.extraParams?.input_reference
-    const candidateInputReference: string | string[] | undefined =
-      input.inputReference ??
-      (typeof extraInputRefRaw === 'string' && extraInputRefRaw.trim()
-        ? extraInputRefRaw.trim()
-        : Array.isArray(extraInputRefRaw)
-          ? extraInputRefRaw.filter(
-              (x): x is string => typeof x === 'string' && x.trim().length > 0,
-            )
-          : undefined)
+    const seedance = seedance26Profile(model)
+    if (seedance && input.extraParams?.mode != null) {
+      throw new ReferenceContractError(seedance.name + ' 请使用 omni_reference_task_type 指定任务类型，不能使用 mode。')
+    }
+    const profile = videoReferenceProfile(model)
+    // Compare each representation as one ordered sequence, including repeats.
+    // Unprofiled models retain their existing structured-over-JSON precedence.
+    const refs = (field: string, ...sources: unknown[]) => {
+      const extra = input.extraParams?.[field]
+      if (profile) return orderedReferences(field, ...sources, extra)
+      const value = [...sources, extra].find(v => Array.isArray(v) ? v.length : Boolean(v))
+      const list = Array.isArray(value) ? value : [value]
+      return list.filter((v): v is string => typeof v === 'string' && !!v.trim()).map(v => v.trim())
+    }
+    const orderedReferenceImages = refs('reference_image', input.referenceImages, input.referenceImage)
+    const inputRefList = refs('input_reference', input.inputReference)
+    const firstFrames = refs('first_frame', input.firstFrame)
+    const lastFrames = refs('last_frame', input.lastFrame)
+    const candidateFirstFrame = firstFrames[0]
+    const candidateLastFrame = lastFrames[0]
+    const candidateRefAudio = singleOrList(refs('reference_audio', input.referenceAudio))
 
-    const inputRefList = Array.isArray(candidateInputReference)
-      ? candidateInputReference.filter(Boolean)
-      : candidateInputReference
-        ? [candidateInputReference]
-        : []
-
-    const candidateFirstFrame =
-      input.firstFrame ||
-      (typeof input.extraParams?.first_frame === 'string' && input.extraParams.first_frame.trim()
-        ? input.extraParams.first_frame.trim()
-        : undefined)
-    const candidateLastFrame =
-      input.lastFrame ||
-      (typeof input.extraParams?.last_frame === 'string' && input.extraParams.last_frame.trim()
-        ? input.extraParams.last_frame.trim()
-        : undefined)
-    const candidateRefAudio =
-      input.referenceAudio ||
-      (typeof input.extraParams?.reference_audio === 'string' &&
-      input.extraParams.reference_audio.trim()
-        ? input.extraParams.reference_audio.trim()
-        : undefined)
-
+    const rawTaskType = videoTaskType(model, input.extraParams)
     // Pre-flight per-model role, count, mutual-exclusion & Magi-2 HTTPS validation
     validateVideoReferencePreFlight({
       model,
-      firstFrameInputs: candidateFirstFrame ? [candidateFirstFrame] : [],
-      lastFrameInputs: candidateLastFrame ? [candidateLastFrame] : [],
+      firstFrameInputs: firstFrames,
+      lastFrameInputs: lastFrames,
+      taskType: rawTaskType,
       referenceImageInputs: orderedReferenceImages,
       inputReferenceInputs: inputRefList,
       referenceAudioInput: candidateRefAudio,
@@ -1157,20 +1134,34 @@ export class LyRouterClient {
 
     // OpenAPI: `resolution` & `duration` are NOT valid `/v1/videos` contract fields (always dropped by gateway).
     const forbiddenKeys = new Set<string>(['resolution', 'duration', 'content'])
+    if (profile) {
+      // The generic merger also accepts image-generation slots.
+      forbiddenKeys.add('image')
+      forbiddenKeys.add('images')
+    }
     if (lower.includes('minimax-h3')) {
-      forbiddenKeys.add('ratio')
       forbiddenKeys.add('generate_audio')
       forbiddenKeys.add('omni_reference_task_type')
     }
 
-    const rawTaskType =
-      typeof input.extraParams?.omni_reference_task_type === 'string'
-        ? input.extraParams.omni_reference_task_type.trim()
-        : undefined
-    const isSeedanceVideoEdit =
-      lower.includes('seedance') && inputRefList.length > 0 && rawTaskType === 'edit'
-
-    // Read unified candidates (explicit top-level wins; fallback to extraParams only when absent)
+    // Only inspected roles may constrain the request.
+    const { size, resolution } = input.size != null || input.resolution != null ? input : input.extraParams ?? {}
+    const dimensions = {
+      size, resolution,
+      ratio: input.ratio ?? input.extraParams?.ratio,
+      aspect_ratio: input.extraParams?.aspect_ratio,
+      first_frame: candidateFirstFrame,
+      last_frame: candidateLastFrame,
+      omni_reference_task_type: input.extraParams?.omni_reference_task_type,
+      reference_task_type: input.extraParams?.reference_task_type,
+    }
+    let patch
+    try {
+      patch = resolveVideoDimensions(model, dimensions)
+    } catch (error) {
+      throw new ReferenceContractError(error instanceof Error ? error.message : '请检查视频规格。')
+    }
+    const inheritsDuration = videoSourceMode(model, dimensions) === 'edit'
     const candidateSeconds =
       typeof input.seconds === 'number'
         ? input.seconds
@@ -1178,14 +1169,22 @@ export class LyRouterClient {
           ? input.extraParams.seconds
           : undefined
 
+    if (seedance && !inheritsDuration) {
+      const seconds = input.seconds ?? input.extraParams?.seconds
+      if (seconds != null && seconds !== -1 &&
+          (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 4 || seconds > 30)) {
+        throw new ReferenceContractError(seedance.name + ' 时长必须为 4–30 整秒或 -1。')
+      }
+    }
+
     // Resolve & clamp `seconds` according to official per-model limits
     let resolvedSeconds: number | undefined =
       typeof candidateSeconds === 'number' && (candidateSeconds > 0 || candidateSeconds === -1)
         ? Math.round(candidateSeconds)
         : undefined
 
-    if (isSeedanceVideoEdit) {
-      // OpenAPI: Seedance video edit omits seconds (inherits source video duration)
+    if (inheritsDuration) {
+      // Seedance and HappyWan edits inherit the duration of the source video.
       resolvedSeconds = undefined
       forbiddenKeys.add('seconds')
     } else if (lower.includes('magi-2')) {
@@ -1212,87 +1211,17 @@ export class LyRouterClient {
       }
     }
 
-    // Resolve `size` & `ratio` according to official gateway contract
-    let resolvedSize =
-      input.size ||
-      input.resolution ||
-      (typeof input.extraParams?.size === 'string' && input.extraParams.size.trim()
-        ? input.extraParams.size.trim()
-        : undefined)
-    let resolvedRatio =
-      input.ratio ||
-      (typeof input.extraParams?.ratio === 'string' && input.extraParams.ratio.trim()
-        ? input.extraParams.ratio.trim()
-        : undefined)
-
-    // Normalize tier casing for uppercase-strict models (MiniMax H3, Wan 3.0, HappyWan, HappyHorse)
-    const needsUpperTier =
-      lower.includes('minimax-h3') ||
-      lower.includes('wan3.0') ||
-      lower.includes('wan-3') ||
-      lower.includes('happywan') ||
-      lower.includes('happyhorse')
-    if (resolvedSize && needsUpperTier && /^(\d+p|2k)$/i.test(resolvedSize)) {
-      resolvedSize = resolvedSize.toUpperCase()
-    }
-
-    if (lower.includes('minimax-h3-max')) {
-      if (!resolvedSize || resolvedSize === '2K' || resolvedSize === '720P' || resolvedSize === '1080P') {
-        resolvedSize = '768P'
-      }
-      resolvedRatio = undefined
-    } else if (lower.includes('minimax-h3')) {
-      if (!resolvedSize || resolvedSize === '720P' || resolvedSize === '1080P') {
-        resolvedSize = '768P'
-      }
-      resolvedRatio = undefined
-    } else if (lower.includes('happywan') && !resolvedSize) {
-      resolvedSize = '720P'
-    } else if (
-      resolvedRatio &&
-      (dimConfig.mode === 'size-pixels-only' || dimConfig.mode === 'size-pixels-or-tier')
-    ) {
-      const isPixel = resolvedSize ? /^\d+x\d+$/i.test(resolvedSize) : false
-      if (!isPixel) {
-        const patch = resolveDimensionApiPatch(dimConfig, resolvedRatio, resolvedSize)
-        if (patch.size) resolvedSize = patch.size
-      }
-      resolvedRatio = undefined
-      forbiddenKeys.add('ratio')
-    }
-
-    // Format `input_reference` (reference video) per model contract:
-    // Seedance expects single string URL; MiniMax expects array of URLs; Wan/HappyWan/Magi-2 accept either.
-    let formattedInputRef: string | string[] | undefined =
-      inputRefList.length === 0
-        ? undefined
-        : inputRefList.length === 1
-          ? inputRefList[0]
-          : inputRefList
-    if (formattedInputRef) {
-      if (lower.includes('seedance')) {
-        formattedInputRef = Array.isArray(formattedInputRef)
-          ? formattedInputRef[0]
-          : formattedInputRef
-      } else if (lower.includes('minimax-h3')) {
-        formattedInputRef = Array.isArray(formattedInputRef)
-          ? formattedInputRef
-          : [formattedInputRef]
-      }
-    }
-
-    const formattedRefImage: string | string[] | undefined =
-      orderedReferenceImages.length > 1
-        ? orderedReferenceImages
-        : orderedReferenceImages[0]
+    // MiniMax requires an array even for one video. All supported models preserve the full list.
+    const formattedInputRef = lower.includes('minimax-h3') && inputRefList.length
+      ? inputRefList : singleOrList(inputRefList)
+    const formattedRefImage = singleOrList(orderedReferenceImages)
 
     const payload = buildMergedPayload({
       basePayload: {
         model,
         prompt: input.prompt,
         seconds: resolvedSeconds,
-        size: resolvedSize,
-        ratio: resolvedRatio,
+        ...patch,
         first_frame: candidateFirstFrame,
         last_frame: candidateLastFrame,
         reference_image: formattedRefImage,
@@ -1312,11 +1241,39 @@ export class LyRouterClient {
       forbiddenKeys,
     })
 
+    const watermark = input.watermark ?? input.extraParams?.watermark
+    if (seedance && watermark != null && typeof watermark !== 'boolean') {
+      throw new ReferenceContractError('watermark 必须为布尔值。')
+    }
     applyWatermark(payload, model, true, input.watermark, input.extraParams, knownSupportedParams)
+    if (seedance) {
+      payload.prompt = input.prompt
+      if (input.generateAudio != null) payload.generate_audio = input.generateAudio
+      if (input.returnLastFrame != null) payload.return_last_frame = input.returnLastFrame
+      if (input.seed != null) payload.seed = input.seed
+      const { seed, output_format } = payload
+      if (seed != null && (typeof seed !== 'number' || !Number.isInteger(seed) || seed < -1 || seed > 4294967295)) {
+        throw new ReferenceContractError(seedance.name + ' 的 seed 必须是 -1 至 4294967295 的整数。')
+      }
+      if (output_format != null && output_format !== 'mp4' && output_format !== 'mov') {
+        throw new ReferenceContractError(seedance.name + ' 的 output_format 仅支持 mp4 或 mov。')
+      }
+      for (const key of ['generate_audio', 'return_last_frame']) {
+        if (payload[key] != null && typeof payload[key] !== 'boolean') {
+          throw new ReferenceContractError(key + ' 必须为布尔值。')
+        }
+      }
+    }
     assertImageGroupTransport([candidateFirstFrame, candidateLastFrame, ...orderedReferenceImages].filter((x): x is string => Boolean(x)))
-    for (const [field, expected] of Object.entries({ first_frame: candidateFirstFrame, last_frame: candidateLastFrame, reference_image: formattedRefImage, input_reference: formattedInputRef, reference_audio: candidateRefAudio })) {
+    const expectedFields = {
+      first_frame: candidateFirstFrame, last_frame: candidateLastFrame,
+      reference_image: formattedRefImage, reference_audio: candidateRefAudio,
+      input_reference: formattedInputRef,
+      ...(profile?.taskKey && rawTaskType != null ? { [profile.taskKey]: rawTaskType } : {}),
+    }
+    for (const [field, expected] of Object.entries(expectedFields)) {
       if (expected !== undefined && JSON.stringify(payload[field]) !== JSON.stringify(expected)) {
-        throw new ReferenceContractError(`当前模型不支持所选参考素材字段 ${field}，已停止提交。`)
+        throw new ReferenceContractError(`提交字段 ${field} 与所选任务或参考素材不一致，已停止提交。`)
       }
     }
     checkResolutionTier(model, payload, dimConfig)
@@ -1330,7 +1287,7 @@ export class LyRouterClient {
     })
 
     if (!res.ok) {
-      throw await formatHttpError(res, `POST /videos (model=${model})`)
+      throw await formatHttpError(res, `POST /videos (model=${model})`, 'submission')
     }
 
     const body = (await res.json()) as Record<string, unknown>
@@ -1338,6 +1295,7 @@ export class LyRouterClient {
     if (!state.id) {
       throw new Error(`LYRouter POST /videos 未返回有效的任务 ID: ${JSON.stringify(body).slice(0, 300)}`)
     }
+    state.submittedParams = canvasOptions(payload, hasVideoDimensionContract(model) ? undefined : knownSupportedParams)
     return state
   }
 
@@ -1488,7 +1446,7 @@ export class LyRouterClient {
       }
 
       if (isVideoTerminalFailure(current.status)) {
-        throw new VideoTaskTerminalError(taskId, current.status, current.errorMessage)
+        throw VideoTaskTerminalError.fromState(current, taskId)
       }
 
       if (Date.now() >= deadline) {

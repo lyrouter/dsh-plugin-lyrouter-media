@@ -1,5 +1,9 @@
+import { billingOverrideError, imageSpecSummary } from '../canvas-dimensions.js'
 import { DIALOG_POLICY, RESULT_GUIDANCE } from './dialog-policy.js'
 import { stat } from 'node:fs/promises'
+import { canvasReferences } from '../canvas-params.js'
+import { resolveImageDimensions } from '../image-dimensions.js'
+import { QWEN_IMAGE_3, canvasOptions, hasImageDimensionContract, imageDimensionMode } from '../param-profiles.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { resolveLyRouterEndpoint } from '../auth.js'
@@ -8,6 +12,7 @@ import { LyRouterClient } from '../client.js'
 import type { LyRouterMediaConfig } from '../config.js'
 import { ImageHostRequiredError } from '../image-host.js'
 import {
+  ReferenceContractError,
   enrichUpstreamReferenceError,
   prepareImageEditGroup,
   shouldRetryWithImageHostOnUpstreamError,
@@ -24,6 +29,8 @@ export function createEditImageTool(
     name: 'lyrouter_edit_image',
     description:
       `Edit or transform an existing local or remote image via LYRouter (https://api.lyrouter.com/v1/images/edits). ` +
+      `Use either exact pixels or a ratio and tier. MiniMax H3 Image pixel size excludes area and aspect_ratio. ` +
+      `For qwen/qwen-image-3.0 use 1–3 sources, no mask, size auto/1K/2K or pixels, extraParams.enable_thinking and optional prompt_extend_mode=direct. ` +
       `Supports maskPath, extraImagePaths, and arbitrary model-specific extraParams (e.g. background, task, output_format). ` +
       `Automatically uses configured image hosting when needed, or prompts the user if a public image host URL is required. ` +
       `Default model: ${config.defaultEditModel}. ` +
@@ -65,11 +72,12 @@ export function createEditImageTool(
         type: 'string',
         description: 'Optional aspect ratio (e.g. "16:9", "1:1").',
       },
+      n: { type: 'integer', description: 'Qwen Image 3.0 output count, from 1 to 6.' },
       watermark: { type: 'boolean', description: 'Optional watermark toggle; defaults off when supported.' },
       extraParams: {
         type: 'object',
         additionalProperties: true,
-        description: 'Optional model-specific personalized parameters (e.g. { "background": "transparent", "task": "inpaint" }).',
+        description: 'Set n in only one place. Optional model-specific parameters (e.g. { "background": "transparent", "task": "inpaint" }).',
       },
       outputPath: {
         type: 'string',
@@ -89,20 +97,25 @@ export function createEditImageTool(
           model: { type: 'string', required: true },
           elapsedMs: { type: 'number', required: true },
           credentialSource: { type: 'string', required: true },
+          submittedParams: { type: 'object', additionalProperties: true },
           revisedPrompt: { type: 'string' },
         },
       },
       render(args, value) {
         const usedDefaultModel = !args?.model?.trim()
         const refCount = 1 + (args?.extraImagePaths?.length ?? 0)
+        const params = value.submittedParams ?? {
+          ...args?.extraParams, size: args?.size ?? args?.extraParams?.size,
+          aspect_ratio: args?.aspectRatio ?? args?.extraParams?.aspect_ratio,
+        }
         const paramItems: string[] = [
           `模型: ${value.model}${usedDefaultModel ? '（默认）' : ''}`,
           `参考图: ${refCount} 张${args?.maskPath ? ' + 蒙版' : ''}`,
-          `尺寸/比例: ${args?.size || args?.aspectRatio ? [args?.aspectRatio, args?.size].filter(Boolean).join(' · ') : '模型默认'}`,
+          `尺寸/比例: ${imageSpecSummary(value.model, params, Boolean(args?.maskPath))}`,
         ]
-        if (args?.extraParams && Object.keys(args.extraParams).length > 0) {
-          paramItems.push(`扩展参数: ${JSON.stringify(args.extraParams)}`)
-        }
+        const extra = canvasOptions(value.submittedParams ?? args?.extraParams ?? {})
+        for (const key of ['size', 'area', 'ratio', 'aspect_ratio', 'seconds']) delete extra[key]
+        if (Object.keys(extra).length) paramItems.push(`扩展参数: ${JSON.stringify(extra)}`)
         const lines = [
           `Image edited successfully via LYRouter (model: ${value.model}, ${(value.elapsedMs / 1000).toFixed(1)}s):`,
           `使用参数：${paramItems.join(' | ')}`,
@@ -119,13 +132,17 @@ export function createEditImageTool(
       },
     },
     async execute(args, exec) {
+      const model = args.model?.trim() || config.defaultEditModel
+      const extras = args.extraParams as Record<string, unknown> | undefined
+      const conflict = billingOverrideError(model, { n: args.n }, extras)
+      if (conflict) throw new ReferenceContractError(conflict)
       const endpoint = await resolveLyRouterEndpoint(ctx)
       const workspaceDir = await resolveWorkspaceDir(ctx, exec)
       store?.setWorkspaceDir(workspaceDir)
       await store?.ensureLoaded()
       store?.assertWritable()
 
-      const model = args.model?.trim() || config.defaultEditModel
+      if (model === QWEN_IMAGE_3 && !args.prompt?.trim()) throw new Error('Qwen Image 3.0 需要改图提示词。')
       const saveTarget = await resolveEffectiveMediaSaveTarget({
         sessionWorkspaceDir: workspaceDir,
         defaultOutputDir: config.outputDir,
@@ -135,8 +152,17 @@ export function createEditImageTool(
       const allMedia = await client.listMediaModels('all', exec.signal).catch(() => undefined)
       const modelMeta = allMedia?.find(m => m.id === model)
       const orderedSourcePaths = [args.imagePath, ...(args.extraImagePaths ?? [])]
-      const extraParams = { ...(args.extraParams as Record<string, unknown> | undefined), ...(typeof args.watermark === 'boolean' ? { watermark: args.watermark, aigc_watermark: args.watermark } : {}) }
+      const extraParams: Record<string, unknown> = {
+        ...extras,
+        ...(model === QWEN_IMAGE_3 && args.n !== undefined ? { n: args.n } : {}),
+        ...(typeof args.watermark === 'boolean' ? { watermark: args.watermark, aigc_watermark: args.watermark } : {}),
+      }
 
+      if (hasImageDimensionContract(model)) {
+        resolveImageDimensions(model, {
+          ...extraParams, size: args.size ?? extraParams.size, aspect_ratio: args.aspectRatio ?? extraParams.aspect_ratio,
+        }, true, Boolean(args.maskPath))
+      }
       let preparedGroup = await prepareImageEditGroup({
         ctx,
         baseConfig: config.imageHost,
@@ -224,10 +250,14 @@ export function createEditImageTool(
 
       if (store) {
         const sources = [...preparedGroup.sources.map((source, index) => ({ path: source.localAbsPath ?? orderedSourcePaths[index], role: index === 0 ? 'edit_source' as const : 'edit_extra' as const })),
-          ...(args.maskPath ? [{ path: args.maskPath, role: 'mask' as const }] : [])]
+          ...(args.maskPath ? [{ path: preparedGroup.maskLocalAbsPath ?? args.maskPath, role: 'mask' as const }] : [])]
         const unlinked: Array<{path: string; role: string; index: number}> = []
+        const linked = new Set<string>()
         const parentNodes = sources.flatMap((source, index) => {
-          const hit = source.path ? store.findNodeOutputByFilePath(source.path) : undefined
+          const found = source.path ? store.findNodeOutputByFilePath(source.path) : undefined
+          const key = found && `${found.node.id}:${found.sourceIndex}`
+          const hit = model === QWEN_IMAGE_3 && key && linked.has(key) ? undefined : found
+          if (key) linked.add(key)
           if (!hit && source.path) unlinked.push({ path: source.path, role: source.role, index })
           return hit ? [{ ...hit, role: source.role }] : []
         })
@@ -241,17 +271,15 @@ export function createEditImageTool(
             prompt: args.prompt ?? 'UPSCALE',
             model: result.model,
             params: {
-              size: args.size,
-              aspect_ratio: args.aspectRatio,
-              ...extraParams,
-              ...(unlinked.length ? { _agentUnlinkedImageRefs: unlinked } : {}),
+              ...result.submittedParams,
+              ...canvasReferences('image', { _agentUnlinkedImageRefs: unlinked }),
             },
+            dimensionSource: imageDimensionMode(model, extraParams, Boolean(args.maskPath)),
             filePath,
             fileWorkspaceDir: workspaceDir,
             byteSize: info?.size,
             source: 'agent',
             position: store.pickNextPosition(parentIds.length > 0 ? parentIds : undefined),
-            aspectRatio: args.aspectRatio,
             createdAt: Date.now(),
             elapsedMs: result.elapsedMs,
           })
@@ -271,6 +299,7 @@ export function createEditImageTool(
         model: result.model,
         elapsedMs: result.elapsedMs,
         credentialSource: endpoint.apiKeyRef,
+        submittedParams: result.submittedParams,
         ...(result.revisedPrompt ? { revisedPrompt: result.revisedPrompt } : {}),
       }
     },

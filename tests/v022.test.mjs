@@ -212,11 +212,13 @@ test('desktop entry registers shared main and right panels, respects old slots a
     const registered=[]
     const disposers=[]
     let opened, toggled, sessionId, selected, right, layout
+    const defaultNavigation = supportsMain ? {openBundle:id=>{opened=id}} : undefined
+    let navigation = defaultNavigation
     const ctx={
       get pluginNavigation(){throw new Error('cannot get property "pluginNavigation" without inject')},
       get sidebarRight(){throw new Error('cannot get property "sidebarRight" without inject')},
       get(name){
-        if(name==='pluginNavigation')return supportsMain?{openBundle:id=>{opened=id}}:undefined
+        if(name==='pluginNavigation')return navigation
         if(name==='uiSession')return {adapter:{current:{getSnapshot:()=>({key:sessionId})}}}
         if(name==='layout')return layout
         if(name==='sidebarRight' && right)return right
@@ -252,8 +254,28 @@ test('desktop entry registers shared main and right panels, respects old slots a
       send({type:'lyrouter:query-fullscreen'})
       assert.equal(messages[0].canNavigate,supportsMain)
       assert.equal(messages.some(m=>m.type==='lyrouter:fullscreen-state'),!isMain)
+      opened=undefined
+      onMessage({origin:'https://other.test',source:frame.contentWindow,data:{type:'lyrouter:open-plugin'}})
+      onMessage({origin:window.location.origin,source:{},data:{type:'lyrouter:open-plugin'}})
+      assert.equal(opened,undefined)
       send({type:'lyrouter:open-plugin'})
       assert.equal(opened,supportsMain?'dsh-plugin-lyrouter-media':undefined)
+      assert.equal(messages.some(m=>m.type==='lyrouter:plugin-navigation-failed'),!supportsMain)
+      for(const openBundle of [undefined,()=>{throw Error('detail unavailable')}]) {
+        opened=undefined
+        navigation={openBundle,openList(){opened='installed'}}
+        send({type:'lyrouter:query-fullscreen'})
+        assert.equal(messages.filter(m=>m.type==='lyrouter:host-state').at(-1).canNavigate,true)
+        send({type:'lyrouter:open-plugin'})
+        assert.equal(opened,'installed')
+      }
+      navigation={}
+      send({type:'lyrouter:query-fullscreen'})
+      assert.equal(messages.filter(m=>m.type==='lyrouter:host-state').at(-1).canNavigate,false)
+      navigation={openList(){throw Error('host unavailable')}}
+      send({type:'lyrouter:open-plugin'})
+      assert.equal(messages.at(-1).type,'lyrouter:plugin-navigation-failed')
+      navigation=defaultNavigation
       toggled=undefined
       send({type:'lyrouter:set-fullscreen',fullscreen:true})
       assert.equal(toggled,isMain?undefined:frame)

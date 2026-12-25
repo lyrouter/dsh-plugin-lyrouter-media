@@ -1,3 +1,7 @@
+import { describeStudioError } from '../../../src/studio-error.js'
+import { ErrorDetails } from '../ErrorDetails.js'
+import { describeDimensions } from '../../../src/canvas-dimensions.js'
+import { seedance26Profile } from '../../../src/param-profiles.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import {
@@ -17,6 +21,8 @@ import {
   Wand2,
   Zap,
 } from 'lucide-react'
+import { Music2 } from 'lucide-react'
+import { AudioPlayer } from '../AudioPlayer.js'
 import { mediaFileUrl } from '../api.js'
 import type { CanvasNodeData } from '../types.js'
 
@@ -102,9 +108,10 @@ export function MediaCardNode({ data, selected }: NodeProps) {
   const showUpscaleLabel = !prompt && isUpscale && (item.status === 'completed' || item.status === 'draft')
   const promptText = showUpscaleLabel
     ? `高清超分放大（${String(item.params.size || '4K')}）`
-    : prompt || (item.status === 'draft' ? '（暂未填写提示词）' : '')
+    : prompt
 
   const shortModel = item.model.includes('/') ? item.model.split('/').slice(1).join('/') : item.model
+  const seedance = seedance26Profile(item.model)
   const titleLabel =
     item.source === 'upload'
       ? (item.kind === 'video' ? '视频素材' : '素材图')
@@ -115,10 +122,10 @@ export function MediaCardNode({ data, selected }: NodeProps) {
           : '图片创作'
 
   const specSummary = [
-    item.params.ratio || item.params.aspect_ratio,
-    item.params.resolution || item.params.size,
+    describeDimensions(item),
     item.params.quality ? `Q:${String(item.params.quality)}` : undefined,
-    item.params.seconds ? `${String(item.params.seconds)}s` : undefined,
+    item.dimensionSource === 'edit' ? '沿用源时长'
+      : item.params.seconds === -1 ? '自动时长' : item.params.seconds ? `${String(item.params.seconds)}s` : undefined,
   ]
     .filter(Boolean)
     .join(' · ')
@@ -136,6 +143,9 @@ export function MediaCardNode({ data, selected }: NodeProps) {
     handlers.onCaptureVideoFrame(item, dataUri)
   }
 
+  const problem = item.status === 'failed'
+    ? describeStudioError(item.error, { errorCode: item.errorCode, generation: true })
+    : undefined
   const stage = item.taskStage ?? (item.taskId ? 'rendering' : 'submitting')
   const stageText = {
     submitting: '正在提交视频任务…',
@@ -155,12 +165,12 @@ export function MediaCardNode({ data, selected }: NodeProps) {
   return (
     <div className={`media-card ${selected ? 'selected' : ''} ${isLinkTargetMode ? 'targeting' : ''}`}>
       {/* Left Input Handle (accepts wires from upstream reference images) */}
-      <Handle
+      {item.kind !== 'audio' && <Handle
         type="target"
         position={Position.Left}
         className="wire-handle-in"
-        title="拖入参考图连线到此节点"
-      />
+        title="拖入参考图连线到此卡片"
+      />}
 
       {/* Right (+) Output Handle (click directly OR drag to blank space / another node!) */}
       {item.status === 'completed' && (
@@ -173,9 +183,9 @@ export function MediaCardNode({ data, selected }: NodeProps) {
             handlers.onOpenSpawnMenu(item, e.clientX, e.clientY)
           }}
           title={
-            item.kind === 'video'
-              ? '点击 (+) 或向右拖线：将该视频作为参考视频新建下游视频节点'
-              : '点击 (+) 立即新建下游改图/生视频节点（也可按住拖线连到其他节点）'
+            item.kind === 'audio' ? '点击 + 或拖线，用此音频新建视频卡'
+              : item.kind === 'video' ? '点击 + 或拖线，用此视频新建视频卡'
+              : '点击 + 选择创作类型，或拖线到其他卡片'
           }
         />
       )}
@@ -184,16 +194,16 @@ export function MediaCardNode({ data, selected }: NodeProps) {
         <div className="media-card-header">
           <div className="card-badges">
             <span className={`badge ${item.kind}`} title={item.model}>
-              {item.kind === 'video' ? <Film size={11} /> : <ImageIcon size={11} />}
-              <span>{titleLabel} · {shortModel}</span>
+              {item.kind === 'audio' ? <Music2 size={11} /> : item.kind === 'video' ? <Film size={11} /> : <ImageIcon size={11} />}
+              <span>{item.kind === 'audio' ? '音频素材' : seedance?.name ?? `${titleLabel} · ${shortModel}`}</span>
             </span>
             {item.source === 'agent' && <span className="badge agent">Agent</span>}
-            {specSummary && <span className="badge meta">{specSummary}</span>}
+            {item.kind !== 'audio' && specSummary && <span className="badge meta" title={specSummary}>{specSummary}</span>}
           </div>
           {item.status !== 'pending' && item.status !== 'running' && (
             <button
               className="mini-btn"
-              title="删除节点"
+              title="删除卡片"
               onClick={e => {
                 e.stopPropagation()
                 handlers.onDelete(item.id)
@@ -204,20 +214,23 @@ export function MediaCardNode({ data, selected }: NodeProps) {
           )}
         </div>
 
-        {item.status === 'draft' ? (
+        {item.kind === 'audio' ? (
+          <div className="audio-card-body" style={{ padding: 12 }}>
+            <div title={item.prompt} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginBottom: 10 }}>
+              {item.prompt}
+            </div>
+            <AudioPlayer src={activeFileUrl} name={item.prompt} durationMs={item.durationMs} />
+          </div>
+        ) : item.status === 'draft' ? (
           <div className="draft-placeholder">
             <Sparkles size={20} color="#818cf8" />
             <div style={{ color: '#e2e8f0', fontWeight: 500 }}>
-              {item.kind === 'video' ? '待生成视频节点' : '待生成图片节点'}
+              {item.kind === 'video' ? '待生成视频' : '待生成图片'}
             </div>
             {isUpscale ? (
               <div>连接源图后即可放大，无需填写提示词</div>
             ) : (
-              <div>
-                可从左侧图片拖线连入作为参考素材，
-                <br />
-                在下方输入提示词（支持 ✨ AI 润色）后点 <strong>(↑)</strong> 开始生成
-              </div>
+              <div>在下方设置创作内容，点击「开始生成」</div>
             )}
           </div>
         ) : item.status === 'pending' || item.status === 'running' ? (
@@ -237,7 +250,7 @@ export function MediaCardNode({ data, selected }: NodeProps) {
               {item.uploadProgress ? '参考素材准备完成后将自动提交' : '生成中，完成后自动显示'}
             </div>
           </div>
-        ) : item.status === 'failed' ? (
+        ) : problem ? (
           <div
             className={`card-error-box ${
               item.errorCode === 'IMAGE_HOST_REQUIRED' ||
@@ -266,7 +279,8 @@ export function MediaCardNode({ data, selected }: NodeProps) {
                       ? '视频已生成，文件下载失败'
                       : '生成失败'}
             </div>
-            <div className="card-error-text">{item.error || '未知错误'}</div>
+            <div className="card-error-text">{problem.message}</div>
+            <ErrorDetails key={problem.details} details={problem.details} />
             {(item.errorCode === 'VIDEO_DOWNLOAD_FAILED' ||
               item.errorCode === 'VIDEO_POLL_FAILED') &&
               item.taskId && (
@@ -415,7 +429,7 @@ export function MediaCardNode({ data, selected }: NodeProps) {
           </div>
         )}
 
-        {promptText && (
+        {item.kind !== 'audio' && promptText && (
           <div className={`card-prompt${showUpscaleLabel ? ' card-upscale-label' : ''}`} title={promptText}>
             {promptText}
           </div>
@@ -424,7 +438,12 @@ export function MediaCardNode({ data, selected }: NodeProps) {
         {item.status === 'completed' && (
           <div className="card-actions card-actions-bar nodrag" onClick={e => e.stopPropagation()}>
             <div className="card-actions-primary">
-              {item.kind === 'image' ? (
+              {item.kind === 'audio' ? (
+                <button type="button" className="mini-btn" title="以这段音频新建视频草稿"
+                  onClick={() => handlers.onSpawnDownstream(item, 'video')}>
+                  <Film size={11} /> 生视频
+                </button>
+              ) : item.kind === 'image' ? (
                 <>
                   <button
                     type="button"

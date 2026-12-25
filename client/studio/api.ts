@@ -1,3 +1,4 @@
+import { describeStudioError, type StudioProblem } from '../../src/studio-error.js'
 import type {
   CanvasBoardSnapshot,
   PromptEnhancePreset,
@@ -40,26 +41,38 @@ export interface PluginVersionInfo {
 export class ApiRequestError extends Error {
   readonly status: number
 
-  constructor(message: string, status: number) {
-    super(message)
+  readonly details?: string
+
+  constructor(problem: StudioProblem, status: number) {
+    super(problem.message)
+    this.details = problem.details
     this.name = 'ApiRequestError'
     this.status = status
   }
 }
 
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(sessionId ? { 'X-LYRouter-Session': sessionId } : {}),
-      ...(init?.headers ?? {}),
-    },
-  })
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
-  if (!res.ok) {
+  const context = {
+    host: path.startsWith('/image-host'),
+    generation: path.startsWith('/tasks/') || path.endsWith('/run'),
+  }
+  let res: Response
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(sessionId ? { 'X-LYRouter-Session': sessionId } : {}),
+        ...(init?.headers ?? {}),
+      },
+    })
+  } catch (err) {
+    throw new ApiRequestError(describeStudioError(err, context), 0)
+  }
+  const data: unknown = await res.json().catch(() => null)
+  if (!res.ok || data == null) {
     throw new ApiRequestError(
-      typeof data.error === 'string' ? data.error : `HTTP ${res.status}`,
+      describeStudioError(data, { ...context, status: res.ok ? undefined : res.status }),
       res.status,
     )
   }
@@ -120,8 +133,10 @@ export const api = {
     model?: string
     params?: Record<string, unknown>
     connectFrom?: Array<{
+      edgeId?: string
       sourceNodeId: string
       role?: CanvasEdgeRole
+      label?: string
       sourceIndex?: number
     }>
   }) =>
@@ -143,6 +158,12 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  convertVideoFrames: (nodeId: string, expected: [string, CanvasEdgeRole, number][], extra: Record<string, unknown>) =>
+    jsonRequest<{ ok: boolean; node: CanvasNodeData; edges: CanvasEdgeData[] }>(
+      `/nodes/${encodeURIComponent(nodeId)}/reference-images`, {
+        method: 'POST', body: JSON.stringify({ expected, extra }),
+      }),
 
   runNode: (
     nodeId: string,
@@ -180,13 +201,19 @@ export const api = {
       method: 'POST',
     }),
 
+  connectBatch: (target: string, inputs: { sourceNodeId: string; sourceIndex?: number }[]) =>
+    jsonRequest<{ ok: boolean; edges: CanvasEdgeData[]; node: CanvasNodeData }>('/edges/batch', {
+      method: 'POST', body: JSON.stringify({ target, inputs }),
+    }),
+
   connectEdge: (payload: {
+    preserveSlot?: boolean
     source: string
     target: string
     role?: CanvasEdgeRole
     sourceIndex?: number
   }) =>
-    jsonRequest<{ ok: boolean; edge: CanvasEdgeData }>('/edges', {
+    jsonRequest<{ ok: boolean; edge: CanvasEdgeData; node: CanvasNodeData }>('/edges', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -237,7 +264,7 @@ export const api = {
   uploadLocalFile: (file: File) =>
     jsonRequest<{ ok: boolean; node: CanvasNodeData }>(`/upload-binary?fileName=${encodeURIComponent(file.name)}`, {
       method: 'POST', headers: { 'Content-Type': file.type || ({
-        mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', png: 'image/png',
+        mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', png: 'image/png',
         jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp',
       } as Record<string, string>)[file.name.split('.').pop()?.toLowerCase() ?? ''] || 'application/octet-stream' }, body: file,
     }),

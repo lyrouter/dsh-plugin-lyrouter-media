@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
@@ -25,45 +25,45 @@ interface TourStepSpec {
 const TOUR_STEPS: TourStepSpec[] = [
   {
     selector: '[data-tour="topbar"]',
-    badge: '第 1 / 4 步 · 顶部状态与快捷工具',
-    title: '随时管理密钥、图床、存储目录与画布布局',
+    badge: '第 1 / 4 步',
+    title: '熟悉顶部工具',
     icon: <FolderOpen size={16} color="#a5b4fc" />,
     cardPlacement: 'below-top',
     points: [
-      '左侧三个状态胶囊均可点击：随时更换 LYRouter API Key、配置参考图公网图床、或自定义图片与视频的本地保存文件夹。',
-      '右侧工具栏支持一键新建生图/生视频卡片、上传本地素材、按连线流自动整理排版、适应画布居中与一键全屏（悬停任意图标即显示说明）。',
+      '在顶部配置密钥、素材托管和保存目录。',
+      '也可以上传素材、整理排版或切换全屏。',
     ],
   },
   {
     selector: '[data-tour="dock"]',
-    badge: '第 2 / 4 步 · 底部创作台与 @ 素材指代',
-    title: '直观画幅选择、有声视频开关与 @ 小图精准引用',
+    badge: '第 2 / 4 步',
+    title: '开始创作',
     icon: <Wand2 size={16} color="#38bdf8" />,
     cardPlacement: 'above-bottom',
     points: [
-      '未选中卡片时，点「生图」或「生视频」开始创作。底栏可切换模型、画幅和清晰度，点「参数」调整更多选项。',
-      '在输入框写描述时，随时敲 @ 即可弹出画布素材缩略图（如“把 @图1 的主角放进 @图2 的场景中”），点选还会自动连好参考线！',
+      '在 DeepSeek 对话里说出需求，生成的图片和视频会同步到画布。',
+      '在画布上可以自选模型和画幅，输入 @ 引用素材并自动连线。',
     ],
   },
   {
     selector: '[data-tour="enhance"]',
-    badge: '第 3 / 4 步 · ✨ AI 看图 / 看片提示词润色',
-    title: '几个词也能扩写成电影级光影与分镜提示词',
+    badge: '第 3 / 4 步',
+    title: '润色或看图写词',
     icon: <Sparkles size={16} color="#c084fc" />,
     cardPlacement: 'above-bottom',
     points: [
-      '写下想法，点「AI 润色」补充构图、光影与运镜细节。旁边的箭头可以设置润色方向和润色模型。',
-      '添加图片或视频后，留空输入框就能点「看图写词」。点「还原」可恢复原词。',
+      '写下想法后点「AI 润色」。连入参考素材后留空，可用「看图写词」。',
+      '点箭头选择方向和模型，润色后可还原。',
     ],
   },
   {
-    badge: '第 4 / 4 步 · 连线衍生与空白处右键',
-    title: '单击 (+) 衍生下一镜，空白处右键原地新建',
+    badge: '第 4 / 4 步',
+    title: '从已有作品继续创作',
     icon: <MousePointerClick size={16} color="#34d399" />,
     cardPlacement: 'center',
     points: [
-      '单击或拖拽任意图片/视频卡片右侧的 (+) 圆点，即可将它作为「改图源图」「视频首帧/尾帧」或「参考视频」新建下游创作节点；按住 Shift 框选多张卡片还能批量连线。',
-      '在画布空白区域点击鼠标右键（或双击空白处），即可直接在鼠标位置新建生图、新建生视频或上传本地素材。',
+      '点卡片上的 + 查看可用操作，也可拖线引用。',
+      '双击空白处新建卡片，右键可选择创作类型或上传素材。',
     ],
   },
 ]
@@ -80,7 +80,7 @@ export function FeatureTourOverlay({ onClose }: Props) {
   const step = TOUR_STEPS[stepIdx]!
   const isLast = stepIdx === TOUR_STEPS.length - 1
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const updateRect = () => {
       if (!step.selector) {
         setSpotRect(null)
@@ -106,15 +106,22 @@ export function FeatureTourOverlay({ onClose }: Props) {
     }
 
     updateRect()
+    const target = step.selector && document.querySelector(step.selector)
+    const observer = new ResizeObserver(updateRect)
+    if (target) observer.observe(target)
     window.addEventListener('resize', updateRect)
-    return () => window.removeEventListener('resize', updateRect)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', updateRect)
+    }
   }, [step.selector, stepIdx])
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         onClose()
-      } else if (ev.key === 'ArrowRight' || ev.key === 'Enter') {
+      } else if (ev.key === 'ArrowRight' || (ev.key === 'Enter' && !(ev.target instanceof HTMLButtonElement))) {
+        ev.preventDefault()
         if (isLast) onClose()
         else setStepIdx(i => Math.min(TOUR_STEPS.length - 1, i + 1))
       } else if (ev.key === 'ArrowLeft') {
@@ -125,6 +132,10 @@ export function FeatureTourOverlay({ onClose }: Props) {
     return () => window.removeEventListener('keydown', onKey)
   }, [isLast, onClose])
 
+  // The toolbar wraps on small screens. The dock can grow with the draft text.
+  const anchorOffset = spotRect && (step.cardPlacement === 'below-top'
+    ? spotRect.top + spotRect.height + 10
+    : window.innerHeight - spotRect.top + 10)
   return (
     <div className="tour-overlay" onClick={onClose}>
       {spotRect && (
@@ -141,6 +152,11 @@ export function FeatureTourOverlay({ onClose }: Props) {
 
       <div
         className={`tour-card placement-${step.cardPlacement}`}
+        style={anchorOffset ? {
+          [step.cardPlacement === 'below-top' ? 'top' : 'bottom']: anchorOffset,
+          maxHeight: `calc(100vh - ${anchorOffset + 10}px)`,
+          overflowY: 'auto',
+        } : undefined}
         onClick={e => e.stopPropagation()}
       >
         <div className="tour-card-head">
@@ -190,6 +206,7 @@ export function FeatureTourOverlay({ onClose }: Props) {
             )}
             <button
               type="button"
+              autoFocus
               className="icon-btn primary"
               style={{ height: 30, padding: '0 12px' }}
               onClick={() => {

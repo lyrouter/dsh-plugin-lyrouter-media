@@ -1,9 +1,22 @@
+import { audioSlots, audioPrompt, withoutVideoMedia } from '../audio-references.js'
+import { bindVideoInputs, resolveAudioInputs } from './audio-inputs.js'
+import { isVideoReferenceRole } from '../canvas-roles.js'
+import { hasVideoDimensionContract, videoTaskType } from '../video-dimensions.js'
+import { canvasReferences, type CanvasSourcePaths } from '../canvas-params.js'
+import { mapVideoPaths, missingReferenceWarning } from '../replay-references.js'
+import { resolveImageDimensions } from '../image-dimensions.js'
+import { DIMENSION_KEYS, canvasInputRole, canvasOverrideError, dimensionSource, resolveDockDimensions } from '../canvas-dimensions.js'
+import {
+  canvasExtraParams, hasImageDimensionContract, legacyFlashPreset, normalizePixels,
+  resolveModelDimensionConfig, videoReferenceProfile,
+} from '../param-profiles.js'
 import { resolveStudioWorkspace } from './workspace.js'
 import { checkPluginLatestVersion } from './version-check.js'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 import { Transform } from 'node:stream'
+import { inspectAudioBuffer, MAX_AUDIO_BYTES, normalizeAudioMime } from '../audio-inspection.js'
 import { inspectMediaFile } from '../media-inspection.js'
 import { readFile, stat, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -16,7 +29,6 @@ import {
   saveLyRouterApiKey,
 } from '../auth.js'
 import {
-  EDGE_ROLE_LABELS,
   type CanvasEdge,
   type CanvasEdgeRole,
   type CanvasNode,
@@ -31,6 +43,7 @@ import {
   LyRouterClient,
 } from '../client.js'
 import { canRecoverVideo, videoFailurePatch } from '../video-recovery.js'
+import { IncompleteEnhancementError } from '../prompt-enhance.js'
 import type { LyRouterMediaConfig } from '../config.js'
 import {
   describeImageHostStatus,
@@ -42,9 +55,14 @@ import {
   testImageHostConnectivity,
 } from '../image-host.js'
 import {
+  bindImageInputs,
+  bindImagePath,
   enrichUpstreamReferenceError,
   prepareImageEditGroup,
   prepareVideoReferences,
+  preparedVideoFields,
+  orderedReferences,
+  singleOrList,
   ReferenceContractError,
   shouldRetryWithImageHostOnUpstreamError,
 } from '../reference-contract.js'
@@ -74,6 +92,7 @@ const VALID_EDGE_ROLES = new Set<CanvasEdgeRole>([
   'reference_image',
   'input_reference',
   'video_reference',
+  'reference_audio',
 ])
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -89,6 +108,7 @@ const CONTENT_TYPES: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
   '.webm': 'video/webm',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
@@ -314,6 +334,46 @@ function asRecord(v: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
+// A partial picker update is not a decision to discard a missing input or
+// the other saved paths in its group. The dock sends [] after explicit removal.
+function retainReplayInputs(existing: Record<string, unknown>, updated: Record<string, unknown>) {
+  if (!missingReferenceWarning(existing)) return updated
+  const next = { ...updated }
+  for (const key of ['_missingReferences', '_agentUnlinkedImageRefs', '_agentUnlinkedVideoRefs',
+    '_imagePath', '_referenceImagePath', '_referenceImagePaths', '_inputReferencePath', 'reference_image', 'input_reference',
+    '_firstFramePath', '_lastFramePath', 'first_frame', 'last_frame',
+    '_needsFirstFrame', '_needsLastFrame', '_needsMask', '_needsSourceImage']) {
+    if (existing[key] != null && next[key] == null) next[key] = existing[key]
+  }
+  if (!Array.isArray(next._missingReferences)) next._missingReferences = existing._missingReferences
+  return next
+}
+
+function mergeCanvasParams(model: string, params: Record<string, unknown> = {}, extra: Record<string, unknown> = {}, videoPaths?: Record<string, unknown>) {
+  const missing = missingReferenceWarning(params)
+  if (missing) throw new ReferenceContractError(missing)
+  // Check both sources before spreading. In particular, a JSON null must not
+  // turn an edit into a billed text-to-video request or erase selected clips.
+  const fields = canvasExtraParams(model, extra)
+  const conflict = canvasOverrideError(model, params, fields)
+  if (conflict) throw new ReferenceContractError(conflict)
+  const merged = { ...params, ...fields }
+  if (videoPaths) {
+    // Retain the original paths on the card for retries, never upload URLs.
+    const addPaths = (field: string, key: string, ...sources: unknown[]) => {
+      if (sources.every(v => v == null)) return
+      const paths = orderedReferences(field, merged[key], ...sources)
+      if (paths.length) merged[key] = key === '_referenceImagePaths' ? paths : singleOrList(paths)
+    }
+    addPaths('first_frame', '_firstFramePath', videoPaths.firstFramePath)
+    addPaths('last_frame', '_lastFramePath', videoPaths.lastFramePath)
+    addPaths('reference_image', '_referenceImagePaths', videoPaths.referenceImagePaths, videoPaths.referenceImagePath)
+    addPaths('input_reference', '_inputReferencePath', videoPaths.inputReferencePaths, videoPaths.inputReferencePath)
+    addPaths('reference_audio', 'reference_audio', videoPaths.referenceAudioPaths, videoPaths.referenceAudioPath)
+  }
+  return merged
+}
+
 function asEdgeRole(v: unknown): CanvasEdgeRole | undefined {
   return typeof v === 'string' && VALID_EDGE_ROLES.has(v as CanvasEdgeRole)
     ? (v as CanvasEdgeRole)
@@ -409,7 +469,7 @@ interface ResolvedCanvasTaskInputs {
     lastFramePaths: string[]
     referenceImagePaths: string[]
     inputReferencePaths: string[]
-    referenceAudioPath?: string
+    referenceAudioPath?: string | string[]
   }
 }
 
@@ -438,13 +498,15 @@ async function resolveCanvasNodeTaskInputs(
   config: LyRouterMediaConfig,
   nodeId: string,
   workspaceDir: string,
-  extraReferenceAudioUrl?: string,
 ): Promise<ResolvedCanvasTaskInputs | undefined> {
   const node = store.getNode(nodeId)
   if (!node) return undefined
+  if (node.kind === 'audio') throw new ReferenceContractError('音频素材只能用作视频参考。')
 
   const incomingEdges = store.getIncomingEdges(nodeId)
   const params = node.params ?? {}
+  const missing = missingReferenceWarning(params)
+  if (missing) throw new ReferenceContractError(missing)
 
   if (node.kind === 'image') {
     const connectedInputs: ResolvedCanvasInputEntry[] = []
@@ -471,13 +533,21 @@ async function resolveCanvasNodeTaskInputs(
       }
     }
     const fallbackImagePath = asString(params._imagePath)
-    if (connectedInputs.length === 0 && fallbackImagePath) {
+    // A retained extra image cannot take the place of a lost inline base.
+    const hasSource = connectedInputs.some(x => x.role === 'edit_source')
+    if (fallbackImagePath && !hasSource) {
       connectedInputs.push({
         sourceId: 'param:_imagePath',
         sourceIndex: 0,
         role: 'edit_source',
         filePath: fallbackImagePath,
       })
+    }
+    if (params._needsSourceImage === true && !hasSource && !fallbackImagePath) {
+      throw new ReferenceContractError('无法恢复原底图，请重新添加底图后再生成。')
+    }
+    if (params._needsMask === true && !connectedInputs.some(x => x.role === 'mask')) {
+      throw new ReferenceContractError('无法恢复原蒙版，请重新添加蒙版后再生成。')
     }
 
     const model =
@@ -537,86 +607,31 @@ async function resolveCanvasNodeTaskInputs(
     filePath: string
   }> = []
 
-  const paramFirst = asString(params._firstFramePath)
-  if (paramFirst) {
-    firstFramePaths.push(paramFirst)
-    orderedSlots.push({
-      bucket: 'first_frame',
-      sourceId: 'param:_firstFramePath',
-      sourceIndex: 0,
-      role: 'first_frame',
-      filePath: paramFirst,
+  const profile = videoReferenceProfile(targetVideoModel)
+  const addStoredPaths = (role: string, target: string[], ...keys: string[]) => {
+    const paths = orderedReferences(role, ...keys.map(key => params[key]))
+    paths.forEach((filePath, sourceIndex) => {
+      target.push(filePath)
+      orderedSlots.push({ bucket: role, sourceId: 'param:' + keys[0], sourceIndex, role, filePath })
     })
   }
-  const paramLast = asString(params._lastFramePath)
-  if (paramLast) {
-    lastFramePaths.push(paramLast)
-    orderedSlots.push({
-      bucket: 'last_frame',
-      sourceId: 'param:_lastFramePath',
-      sourceIndex: 0,
-      role: 'last_frame',
-      filePath: paramLast,
-    })
-  }
-  if (Array.isArray(params._referenceImagePaths)) {
-    for (let i = 0; i < params._referenceImagePaths.length; i++) {
-      const item = params._referenceImagePaths[i]
-      if (typeof item === 'string' && item.trim()) {
-        const trimmed = item.trim()
-        referenceImagePaths.push(trimmed)
-        orderedSlots.push({
-          bucket: 'reference_image',
-          sourceId: `param:_referenceImagePaths:${i}`,
-          sourceIndex: i,
-          role: 'reference_image',
-          filePath: trimmed,
-        })
-      }
-    }
-  } else if (asString(params._referenceImagePath)) {
-    const p = asString(params._referenceImagePath)!
-    referenceImagePaths.push(p)
-    orderedSlots.push({
-      bucket: 'reference_image',
-      sourceId: 'param:_referenceImagePath',
-      sourceIndex: 0,
-      role: 'reference_image',
-      filePath: p,
-    })
-  }
-  const singleInputRef = asString(params._inputReferencePath)
-  if (singleInputRef) {
-    inputReferencePaths.push(singleInputRef)
-    orderedSlots.push({
-      bucket: 'input_reference',
-      sourceId: 'param:_inputReferencePath',
-      sourceIndex: 0,
-      role: 'input_reference',
-      filePath: singleInputRef,
-    })
-  }
-  const referenceAudioPath = extraReferenceAudioUrl || asString(params.reference_audio)
-  if (referenceAudioPath) {
-    orderedSlots.push({
-      bucket: 'reference_audio',
-      sourceId: extraReferenceAudioUrl ? 'param:extraReferenceAudioUrl' : 'param:reference_audio',
-      sourceIndex: 0,
-      role: 'reference_audio',
-      filePath: referenceAudioPath,
-    })
-  }
+  addStoredPaths('first_frame', firstFramePaths, '_firstFramePath')
+  addStoredPaths('last_frame', lastFramePaths, '_lastFramePath')
+  addStoredPaths('reference_image', referenceImagePaths, '_referenceImagePaths', '_referenceImagePath')
+  addStoredPaths('input_reference', inputReferencePaths, '_inputReferencePath')
+  const audioInputs = resolveAudioInputs(store, nodeId, params)
+  const referenceAudioPath = singleOrList(audioInputs.map(item => item.path))
+  audioInputs.forEach(({ path, sourceId }, sourceIndex) => {
+    orderedSlots.push({ bucket: 'reference_audio', sourceId, sourceIndex, role: 'reference_audio', filePath: path })
+  })
 
   for (const edge of incomingEdges) {
+    if (edge.role === 'reference_audio') continue
     const srcNode = store.getNode(edge.source)
     const srcFile = store.resolveNodeOutputFile(edge.source, edge.sourceIndex)
     if (!srcFile) continue
     const sourceIndex = edge.sourceIndex ?? srcNode?.selectedIndex ?? 0
-    if (
-      edge.role === 'video_reference' ||
-      edge.role === 'input_reference' ||
-      srcNode?.kind === 'video'
-    ) {
+    if (isVideoReferenceRole(edge.role) || srcNode?.kind === 'video') {
       inputReferencePaths.push(srcFile)
       orderedSlots.push({
         bucket: 'input_reference',
@@ -664,7 +679,7 @@ async function resolveCanvasNodeTaskInputs(
       const ref = asRecord(entry)
       const path = asString(ref?.path)
       const role = asEdgeRole(ref?.role)
-      const target = role === 'first_frame' ? firstFramePaths : role === 'last_frame' ? lastFramePaths : role === 'reference_image' ? referenceImagePaths : role === 'input_reference' ? inputReferencePaths : undefined
+      const target = role === 'first_frame' ? firstFramePaths : role === 'last_frame' ? lastFramePaths : role === 'reference_image' ? referenceImagePaths : isVideoReferenceRole(role) ? inputReferencePaths : undefined
       if (!path || !role || !target) continue
       const index = Math.max(0, Math.min(target.length, asNumber(ref?.index) ?? target.length))
       target.splice(index, 0, path)
@@ -672,26 +687,44 @@ async function resolveCanvasNodeTaskInputs(
     }
   }
 
-  // Structured wires/paths take precedence. Raw supported reference fields are used only when the role is otherwise empty.
+  // When raw JSON duplicates a wired or saved role, require identical slots in
+  // identical order. Older cards may include an inline copy of a local frame.
+  const inlineFrames = new Map<string, string>()
   const addExtraRefs = (key: string, target: string[]) => {
-    if (target.length) return
-    const raw = params[key]
-    if (raw === undefined || raw === '') return
-    const list = Array.isArray(raw) ? raw : [raw]
-    for (const value of list) {
-      if (typeof value !== 'string' || !value.trim()) throw new ReferenceContractError(`参考素材字段 ${key} 格式无效。`)
-      target.push(value.trim())
-      orderedSlots.push({ bucket: key, sourceId: 'param:' + key, sourceIndex: target.length - 1, role: key, filePath: value.trim() })
+    if (!target.length) return addStoredPaths(key, target, key)
+    if (!profile) return
+    const raw = orderedReferences(key, params[key])
+    if ((key === 'first_frame' || key === 'last_frame') && target.length === 1 && raw.length === 1 &&
+        !/^(?:https?:|data:|asset:)/i.test(target[0]) && /^data:image\/[^,]+;base64,/i.test(raw[0])) {
+      inlineFrames.set(key, createHash('sha256').update(Buffer.from(raw[0].slice(raw[0].indexOf(',') + 1), 'base64')).digest('hex'))
+      return
     }
+    orderedReferences(key, target, raw)
   }
   addExtraRefs('first_frame', firstFramePaths)
+  if (params._needsFirstFrame === true && !firstFramePaths.length) {
+    throw new ReferenceContractError('原首帧未保存或无法确认来源，请重新添加首帧后再生成。')
+  }
   addExtraRefs('last_frame', lastFramePaths)
+  if (params._needsLastFrame === true && !lastFramePaths.length) {
+    throw new ReferenceContractError('原尾帧未保存或无法确认来源，请重新添加尾帧后再生成。')
+  }
   addExtraRefs('reference_image', referenceImagePaths)
   addExtraRefs('input_reference', inputReferencePaths)
 
   const slotSignatures = await Promise.all(
     orderedSlots.map(async (item, idx) => {
       const digest = await digestCanvasInputRef(workspaceDir, item.filePath)
+      if (item.bucket === 'reference_audio') {
+        const expected = audioInputs[item.sourceIndex]?.sha256
+        if (!digest.ok || (expected && !digest.sig.endsWith(':' + expected))) {
+          throw new ReferenceContractError('原音频已变化或找不到，请重新选择音频 ' + (item.sourceIndex + 1) + '。')
+        }
+      }
+      const inlineHash = inlineFrames.get(item.bucket)
+      if (digest.ok && inlineHash && !digest.sig.endsWith(':' + inlineHash)) {
+        throw new ReferenceContractError('内联图片与所选帧不一致，请只保留一种指定方式。')
+      }
       return {
         idx,
         bucket: item.bucket,
@@ -742,7 +775,6 @@ async function executeCanvasNodeGraphTask(options: {
   workspaceDir: string
   nodeId: string
   forceUploadAllLocals?: boolean
-  extraReferenceAudioUrl?: string
 }): Promise<void> {
   const {
     ctx,
@@ -751,7 +783,6 @@ async function executeCanvasNodeGraphTask(options: {
     workspaceDir,
     nodeId,
     forceUploadAllLocals,
-    extraReferenceAudioUrl,
   } = options
   const initialNode = store.getNode(nodeId)
   if (!initialNode) return
@@ -785,7 +816,7 @@ async function executeCanvasNodeGraphTask(options: {
 
   try {
     // Capture input roles and paths before any asynchronous credential discovery.
-    const snapshotPromise = resolveCanvasNodeTaskInputs(store, config, nodeId, workspaceDir, extraReferenceAudioUrl)
+    const snapshotPromise = resolveCanvasNodeTaskInputs(store, config, nodeId, workspaceDir)
     const configPromise = loadEffectiveImageHostState(config.imageHost)
     const [taskSnapshot, initialHost] = await Promise.all([snapshotPromise, configPromise])
     if (!taskSnapshot) return
@@ -796,7 +827,7 @@ async function executeCanvasNodeGraphTask(options: {
     const saveTarget = await resolveEffectiveMediaSaveTarget({ sessionWorkspaceDir: workspaceDir, defaultOutputDir: config.outputDir, mediaKind: initialNode.kind })
     const verifyTask = async () => {
       controller.signal.throwIfAborted()
-      const current = await resolveCanvasNodeTaskInputs(store, config, nodeId, workspaceDir, extraReferenceAudioUrl)
+      const current = await resolveCanvasNodeTaskInputs(store, config, nodeId, workspaceDir)
       if (!current || current.hasMissingLocalFile ||
           current.taskInputSignature !== taskSnapshot.taskInputSignature ||
           (await loadEffectiveImageHostState(config.imageHost)).configVersion !== initialConfigVersion) {
@@ -810,7 +841,12 @@ async function executeCanvasNodeGraphTask(options: {
 
     await verifyTask()
     const node = taskSnapshot.node
+    if (node.kind === 'audio') throw new ReferenceContractError('音频素材不能提交生成。')
+    const kind = node.kind
     const params = node.params ?? {}
+    const submittedOptions = (submitted?: Record<string, unknown>, used: CanvasSourcePaths = {}) => ({
+      ...(kind === 'video' ? withoutVideoMedia(submitted) : submitted), ...canvasReferences(kind, params, used),
+    })
     const client = new LyRouterClient(endpoint, config, { clientSource: 'canvas', beforeSubmit: async () => {
       await verifyTask()
       store.assertWritable()
@@ -829,7 +865,7 @@ async function executeCanvasNodeGraphTask(options: {
             size: asString(params.size),
             aspectRatio: asString(params.aspect_ratio),
             quality: asString(params.quality),
-            n: requestedCount,
+            n: asNumber(params.n),
             watermark: asBoolean(params.watermark),
             extraParams: params,
             outputDir: saveTarget.effectiveDir,
@@ -842,6 +878,7 @@ async function executeCanvasNodeGraphTask(options: {
         await finish({
           status: 'completed',
           model: result.model,
+          params: submittedOptions(result.submittedParams),
           fileWorkspaceDir: workspaceDir,
           filePaths: result.filePaths,
           selectedIndex: 0,
@@ -862,14 +899,14 @@ async function executeCanvasNodeGraphTask(options: {
       const maskEntries = connectedInputs.filter(x => x.role === 'mask')
       if (maskEntries.length > 1) {
         throw new ReferenceContractError(
-          `图片编辑节点最多只能连接 1 张「重绘遮罩」(mask)，当前连接了 ${maskEntries.length} 张遮罩。`,
+          `改图最多只能连接 1 张蒙版 (mask)，当前连接了 ${maskEntries.length} 张。`,
         )
       }
       const maskEntry = maskEntries[0]
       const nonMaskInputs = connectedInputs.filter(x => x.role !== 'mask')
       if (nonMaskInputs.length === 0) {
         throw new ReferenceContractError(
-          '当前节点仅连接了遮罩 (mask)，缺少源参考图。请至少连接 1 张「源图」。',
+          '当前卡片只有蒙版 (mask)，请至少连接 1 张源图。',
         )
       }
       const sourceEntry =
@@ -880,6 +917,7 @@ async function executeCanvasNodeGraphTask(options: {
         ...extraEntries.map(e => e.filePath),
       ]
 
+      if (hasImageDimensionContract(targetModel)) resolveImageDimensions(targetModel, params, true, Boolean(maskEntry))
       let preparedGroup = await prepareImageEditGroup({
         ctx,
         baseConfig: config.imageHost,
@@ -984,6 +1022,7 @@ async function executeCanvasNodeGraphTask(options: {
       await finish({
         status: 'completed',
         model: result.model,
+        params: submittedOptions(result.submittedParams, { sourceImage: sourceEntry.filePath, mask: maskEntry?.filePath }),
         fileWorkspaceDir: workspaceDir,
         filePaths: result.filePaths,
         selectedIndex: 0,
@@ -1020,13 +1059,13 @@ async function executeCanvasNodeGraphTask(options: {
       referenceImageInputs: referenceImagePaths,
       inputReferenceInputs: inputReferencePaths,
       referenceAudioInput: referenceAudioPath,
+      taskType: videoTaskType(targetVideoModel, params),
       forceUploadAllLocals: Boolean(forceUploadAllLocals),
       purpose: forceUploadAllLocals ? 'retry-after-direct-rejection' : 'video-generate',
       nodeId,
       taskKind: 'video',
       taskInputSignature: taskSnapshot.taskInputSignature,
       expectedInputCount: taskSnapshot.inputCount,
-      extraReferenceAudioUrl,
       beforeUpload: verifyTask, onUploadProgress: uploadProgress,
       signal: controller.signal,
     })
@@ -1034,33 +1073,26 @@ async function executeCanvasNodeGraphTask(options: {
     const submitPreparedVideo = async (prepVid: typeof preparedVideo) => {
       await verifyTask()
       await store.patchNode(nodeId, { uploadProgress: undefined })
-      const refImgs = prepVid.referenceImages.map(r => r.value)
-      const inputRefs = prepVid.inputReferences.map(r => r.value)
+      const extraParams = { ...params }
+      // Prepared URLs replace raw file paths only after every slot has been inspected.
+      for (const field of ['first_frame', 'last_frame', 'reference_image', 'input_reference', 'reference_audio']) {
+        delete extraParams[field]
+      }
       return client.submitVideoTask(
         {
-          prompt: node.prompt,
+          prompt: audioPrompt(node.prompt),
           model: targetVideoModel,
           seconds: asNumber(params.seconds ?? params.duration),
           size: asString(params.size),
           ratio: asString(params.ratio),
           resolution: asString(params.resolution),
-          firstFrame: prepVid.firstFrame?.value,
-          lastFrame: prepVid.lastFrame?.value,
-          referenceImage: refImgs[0],
-          referenceImages: refImgs.length > 0 ? refImgs : undefined,
-          inputReference:
-            inputRefs.length === 0
-              ? undefined
-              : inputRefs.length === 1
-                ? inputRefs[0]
-                : inputRefs,
-          referenceAudio: prepVid.referenceAudio?.value,
+          ...preparedVideoFields(prepVid),
           generateAudio: asBoolean(params.generate_audio),
           returnLastFrame: asBoolean(params.return_last_frame),
           seed: asNumber(params.seed),
           enhancePrompt: asBoolean(params.enhance_prompt),
           watermark: asBoolean(params.watermark),
-          extraParams: params,
+          extraParams,
         },
         controller.signal,
       )
@@ -1075,7 +1107,7 @@ async function executeCanvasNodeGraphTask(options: {
         preparedVideo.lastFrame,
         ...preparedVideo.referenceImages,
         ...preparedVideo.inputReferences,
-        preparedVideo.referenceAudio,
+        ...preparedVideo.referenceAudios,
       ].filter((x): x is NonNullable<typeof x> => Boolean(x))
       const unhosted = [preparedVideo.firstFrame, preparedVideo.lastFrame, ...preparedVideo.referenceImages].filter((r): r is NonNullable<typeof r> => Boolean(r && !r.isPublicUrl))
       const localSizes = allItems.map(r => r.byteSize ?? 0)
@@ -1099,13 +1131,13 @@ async function executeCanvasNodeGraphTask(options: {
             referenceImageInputs: referenceImagePaths,
             inputReferenceInputs: inputReferencePaths,
             referenceAudioInput: referenceAudioPath,
+            taskType: videoTaskType(targetVideoModel, params),
             forceUploadAllLocals: true,
             purpose: 'retry-after-direct-rejection',
             nodeId,
             taskKind: 'video',
             taskInputSignature: taskSnapshot.taskInputSignature,
             expectedInputCount: taskSnapshot.inputCount,
-            extraReferenceAudioUrl,
             beforeUpload: verifyTask, onUploadProgress: uploadProgress,
             signal: controller.signal,
           })
@@ -1130,7 +1162,10 @@ async function executeCanvasNodeGraphTask(options: {
     }
 
     submittedVideoTaskId = submitted.id
-    await store.patchNode(nodeId, { taskId: submitted.id, status: 'running', ...videoTaskProgress(submitted) }, controller)
+    await store.patchNode(nodeId, {
+      taskId: submitted.id, status: 'running', ...videoTaskProgress(submitted),
+      params: submittedOptions(submitted.submittedParams, { firstFrame: firstFramePaths[0], lastFrame: lastFramePaths[0] }),
+    }, controller)
 
     const finished = await client.waitForVideoAndDownload({
       taskId: submitted.id,
@@ -1248,7 +1283,7 @@ export function createStudioRequestHandler(
 
       const needsWorkspace = subPath === '/status' || subPath === '/storage' || subPath === '/storage/reveal'
         || subPath === '/prompt/enhance' || subPath.startsWith('/upload') || subPath.startsWith('/tasks/')
-        || (subPath.startsWith('/nodes/') && (method === 'POST' || method === 'DELETE'))
+        || (subPath.startsWith('/nodes/') && (method === 'POST' || method === 'PATCH' || method === 'DELETE'))
       const workspaceDir = needsWorkspace
         ? await resolveStudioWorkspace(ctx, req.headers?.['x-lyrouter-session'], initialWorkspace)
         : initialWorkspace
@@ -1534,13 +1569,28 @@ export function createStudioRequestHandler(
         }
         const role = asEdgeRole(body.role)
         const edge = await store.connectEdge({
+          preserveSlot: body.preserveSlot === true && store.getNode(source)?.kind === 'audio',
           source,
           target,
           role,
-          label: role ? EDGE_ROLE_LABELS[role] : asString(body.label),
+          label: asString(body.label),
           sourceIndex: asNumber(body.sourceIndex),
         })
-        sendJson(res, 200, { ok: true, edge })
+        sendJson(res, 200, { ok: true, edge, node: store.getNode(target) })
+        return
+      }
+
+      if (method === 'POST' && subPath === '/edges/batch') {
+        const body = await readJsonBody(req)
+        const target = asString(body.target)
+        if (!target || !Array.isArray(body.inputs) || !body.inputs.length) {
+          sendJson(res, 400, { error: '请选择素材与目标卡片。' })
+          return
+        }
+        const edges = await store.connectBatch(target, body.inputs.map(input => ({
+          sourceNodeId: asString(input?.sourceNodeId) ?? '', sourceIndex: asNumber(input?.sourceIndex),
+        })))
+        sendJson(res, 200, { ok: true, edges, node: store.getNode(target) })
         return
       }
 
@@ -1563,21 +1613,38 @@ export function createStudioRequestHandler(
           return
         }
         if (method === 'DELETE') {
-          const existingEdge = store.getSnapshot().edges.find(e => e.id === edgeId)
           const deleted = await store.deleteEdge(edgeId)
           sendJson(res, 200, { ok: true, deleted })
           return
         }
       }
 
+      const convertFrames = /^\/nodes\/([^/]+)\/reference-images$/.exec(subPath)
+      if (method === 'POST' && convertFrames) {
+        const body = await readJsonBody(req)
+        const id = decodeURIComponent(convertFrames[1]!)
+        const extra = mapVideoPaths(asRecord(body.extra) ?? {}, path => bindImagePath(path, workspaceDir))
+        const updated = Array.isArray(body.expected) && !submissions.has(id)
+          ? await store.convertVideoFrames(id, body.expected, extra) : undefined
+        if (!updated) {
+          sendJson(res, 409, { error: '卡片或素材已变化，请重新选择卡片后再转换。' })
+          return
+        }
+        sendJson(res, 200, { ok: true, ...updated })
+        return
+      }
+
       // 9. Draft Node Creation (Drag-to-Spawn / Double-Click Blank / Batch Connect)
       if (method === 'POST' && subPath === '/nodes/draft') {
         const body = await readJsonBody(req)
+        if (body.kind === 'audio') throw new ReferenceContractError('请通过上传素材导入音频。')
         const kind: CanvasNode['kind'] = body.kind === 'video' ? 'video' : 'image'
         const connectFrom = Array.isArray(body.connectFrom)
           ? (body.connectFrom as Array<{
               sourceNodeId?: string
+              edgeId?: string
               role?: string
+              label?: string
               sourceIndex?: number
             }>)
           : []
@@ -1598,33 +1665,19 @@ export function createStudioRequestHandler(
               ? config.defaultEditModel
               : config.defaultImageModel
 
-        const node = await store.upsertNode({
+        const params = asRecord(body.params) ?? {}
+        const created = await store.createDraftWithEdges({
           id: store.createNodeId(kind === 'video' ? 'vid' : 'img'),
-          kind,
-          status: 'draft',
+          kind, status: 'draft',
           prompt: typeof body.prompt === 'string' ? body.prompt : '',
           model: asString(body.model) || defaultModel,
-          params: asRecord(body.params) ?? {},
-          source: 'canvas',
-          position,
-          aspectRatio: kind === 'video' ? '16:9' : '1:1',
-          createdAt: Date.now(),
-        })
-
-        const createdEdges: CanvasEdge[] = []
-        for (const item of connectFrom) {
-          if (!item.sourceNodeId || !store.getNode(item.sourceNodeId)) continue
-          const role = asEdgeRole(item.role)
-          const edge = await store.connectEdge({
-            source: item.sourceNodeId,
-            target: node.id,
-            role,
-            sourceIndex: typeof item.sourceIndex === 'number' ? item.sourceIndex : undefined,
-          })
-          createdEdges.push(edge)
-        }
-
-        sendJson(res, 200, { ok: true, node, edges: createdEdges })
+          params: kind === 'video' ? await bindVideoInputs(params, workspaceDir) : bindImageInputs(params, workspaceDir),
+          source: 'canvas', position, createdAt: Date.now(),
+        }, connectFrom.map(item => ({
+          sourceNodeId: asString(item.sourceNodeId) ?? '', role: asEdgeRole(item.role),
+          label: asString(item.label), sourceIndex: asNumber(item.sourceIndex), edgeId: asString(item.edgeId),
+        })))
+        sendJson(res, 200, { ok: true, ...created })
         return
       }
 
@@ -1645,7 +1698,7 @@ export function createStudioRequestHandler(
           return
         }
         if (existing.kind !== 'video' || !existing.taskId) {
-          sendJson(res, 400, { error: '该节点没有可重新下载的远端视频任务 ID。' })
+          sendJson(res, 400, { error: '该卡片没有可重新下载的远端视频任务 ID。' })
           return
         }
         if (submissions.has(nodeId) || store.hasActiveTask(nodeId)) {
@@ -1729,25 +1782,60 @@ export function createStudioRequestHandler(
           sendJson(res, 409, { error: '该卡片已有正在执行的任务。' })
           return
         }
+        if (existing.kind === 'audio') throw new ReferenceContractError('音频素材只能用作视频参考。')
         const nextModel = asString(body.model) ?? existing.model
         const incomingParams = asRecord(body.params)
         const incomingExtra = asRecord(body.extraParams)
-        const mergedParams = {
-          ...(incomingParams ?? existing.params),
-          ...(incomingExtra ?? {}),
+        let selected = incomingParams ? retainReplayInputs(existing.params, incomingParams) : existing.params
+        // Retry can bypass the picker. Only repair unchanged historical specs,
+        // never a newly entered conflict or an explicit advanced override.
+        const video = existing.kind === 'video'
+        const unchanged = nextModel === existing.model && DIMENSION_KEYS.every(key =>
+          selected[key] === existing.params[key] && !Object.hasOwn(incomingExtra ?? {}, key))
+        const rawSize = selected.size ?? selected.resolution
+        const savedPixels = typeof rawSize === 'string' && normalizePixels(rawSize) &&
+          (existing.status === 'completed' || legacyFlashPreset(nextModel, rawSize))
+        const legacyHints = !rawSize && !selected.area && !(selected.ratio && selected.aspect_ratio) &&
+          (selected._uiTier || selected._uiRatio)
+        if (unchanged && (savedPixels || legacyHints) &&
+            (video ? hasVideoDimensionContract(nextModel) : hasImageDimensionContract(nextModel))) {
+          const source = dimensionSource(nextModel, existing.kind, selected, store.getIncomingEdges(nodeId).map(e =>
+            canvasInputRole(existing.kind, store.getNode(e.source)?.kind, e.role)))
+          const config = resolveModelDimensionConfig(nextModel, video)
+          try {
+            selected = resolveDockDimensions(config, selected, source)
+          } catch (err) {
+            throw new ReferenceContractError(err instanceof Error ? err.message : '请重新选择画幅和档位。')
+          }
+        }
+        if (video && !('_audioSlots' in selected) && !('reference_audio' in selected) && audioSlots(existing.params).length) {
+          selected = { ...selected, _audioSlots: audioSlots(existing.params) }
+        }
+        let mergedParams = mergeCanvasParams(nextModel, selected, incomingExtra, video ? body : undefined)
+        // Replacing picker options on a retry must not silently drop an inline input.
+        for (const key of ['_needsFirstFrame', '_needsLastFrame', '_needsMask', '_needsSourceImage']) {
+          if (existing.params[key] === true) mergedParams[key] = true
         }
         const nextPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : existing.prompt
         const isUpscaleWithoutPrompt =
           nextModel.toLowerCase().includes('nano-banana-3') && mergedParams.task === 'UPSCALE'
         const isWanWithRef =
-          nextModel.toLowerCase().includes('wan3.0') && store.getIncomingEdges(nodeId).length > 0
+          nextModel.toLowerCase().includes('wan3.0') && store.getIncomingEdges(nodeId).some(edge => edge.role !== 'reference_audio')
         if (!nextPrompt.trim() && !isUpscaleWithoutPrompt && !isWanWithRef) {
           sendJson(res, 400, { error: '请输入提示词（也可点击「✨ AI 润色」自动构思生成）' })
           return
         }
 
+        // Reserve before the first asynchronous media read. A second click can
+        // otherwise pass the guard while a local audio file is being hashed.
         submissions.add(nodeId)
         try {
+          if (video) mergedParams = await bindVideoInputs(mergedParams, workspaceDir, existing.params)
+          else mergedParams = bindImageInputs(mergedParams, workspaceDir)
+          if (store.getNode(nodeId) !== existing) {
+            sendJson(res, 409, { error: '卡片已变化，请确认参考素材后重新提交。' })
+            return
+          }
           const requestedCount = existing.kind === 'image' ? (asNumber(mergedParams.n) ?? 1) : 1
           const updated = await store.patchNode(nodeId, {
             status: 'running',
@@ -1763,10 +1851,8 @@ export function createStudioRequestHandler(
             progress: undefined,
             requestedCount,
             createdAt: Date.now(),
-            aspectRatio:
-              asString(mergedParams.ratio) ||
-              asString(mergedParams.aspect_ratio) ||
-              existing.aspectRatio,
+            aspectRatio: undefined,
+            dimensionSource: undefined,
           })
 
 
@@ -1778,7 +1864,6 @@ export function createStudioRequestHandler(
             config,
             store,
             nodeId,
-            extraReferenceAudioUrl: asString(body.referenceAudioPath),
           })
         } finally {
           submissions.delete(nodeId)
@@ -1795,7 +1880,13 @@ export function createStudioRequestHandler(
           if (typeof body.prompt === 'string') patch.prompt = body.prompt
           if (typeof body.model === 'string' && body.model.trim()) patch.model = body.model.trim()
           if (body.params && typeof body.params === 'object') {
-            patch.params = body.params as Record<string, unknown>
+            const old = store.getNode(nodeId)
+            const updated = retainReplayInputs(old?.params ?? {}, body.params as Record<string, unknown>)
+            patch.params = old?.kind === 'video' ? await bindVideoInputs(updated, workspaceDir, old.params) : bindImageInputs(updated, workspaceDir)
+            if (old?.kind === 'video' && (submissions.has(nodeId) || store.hasActiveTask(nodeId))) {
+              sendJson(res, 409, { error: '任务正在执行，请新建版本后调整参数。' })
+              return
+            }
           }
           if (typeof body.selectedIndex === 'number') {
             patch.selectedIndex = body.selectedIndex
@@ -1864,16 +1955,26 @@ export function createStudioRequestHandler(
       }
 
       if (method === 'POST' && subPath === '/upload-binary') {
-        const mime = (req.headers['content-type'] ?? '').split(';')[0]
-        const mediaKind = mime.startsWith('video/') ? 'video' : 'image'
-        const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'video/mp4', 'video/quicktime', 'video/webm']
+        const declared = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase()
+        const name = basename(parsedUrl.searchParams.get('fileName') || '本地上传素材')
+        const byExtension = /\.mp3$/i.test(name) ? 'audio/mpeg' : /\.wav$/i.test(name) ? 'audio/wav' : undefined
+        const audioMime = !declared || declared === 'application/octet-stream' ? byExtension : normalizeAudioMime(declared)
+        if ((declared.startsWith('audio/') && !audioMime) || (byExtension && audioMime !== byExtension) ||
+            (audioMime && /\.[^./]+$/.test(name) && !byExtension) || /\.m4a$/i.test(name)) {
+          sendJson(res, 415, { error: '音频仅支持 MP3 或 WAV，请检查文件格式和扩展名。' })
+          return
+        }
+        const mime = audioMime ?? declared
+        const mediaKind = audioMime ? 'audio' : mime.startsWith('video/') ? 'video' : 'image'
+        const allowed = ['audio/mpeg', 'audio/wav', 'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'video/mp4', 'video/quicktime', 'video/webm']
         if (!allowed.includes(mime)) {
           sendJson(res, 415, { error: '不支持此素材格式。' })
           return
         }
-        const limit = 512 * 1024 * 1024
+        const limit = audioMime ? MAX_AUDIO_BYTES : 512 * 1024 * 1024
+        const tooLarge = audioMime ? '参考音频单个文件不能超过 15 MB。' : '本地导入单文件上限为 512 MiB。'
         if (Number(req.headers['content-length']) > limit) {
-          sendJson(res, 413, { error: '本地导入单文件上限为 512 MiB。' })
+          sendJson(res, 413, { error: tooLarge })
           return
         }
         const saveTarget = await resolveEffectiveMediaSaveTarget({
@@ -1891,24 +1992,39 @@ export function createStudioRequestHandler(
           await pipeline(req, new Transform({
             transform(chunk, _encoding, callback) {
               size += chunk.length
-              callback(size > limit ? new Error('本地导入单文件上限为 512 MiB。') : null, chunk)
+              callback(size > limit ? new Error(tooLarge) : null, chunk)
             },
           }), createWriteStream(partial, { flags: 'wx' }))
-          const inspected = await inspectMediaFile(partial)
-          if (inspected.mime !== mime || size !== inspected.size || !size) throw new Error('文件内容与声明的媒体格式不一致。')
-          if (mediaKind === 'video') await validateVideoFile(partial, mime)
+          const inspected = await inspectMediaFile(partial).catch(() => undefined)
+          if (inspected?.mime !== mime || !inspected || size !== inspected.size || !size) {
+            sendJson(res, 415, { error: '文件内容与声明的媒体格式不一致。' })
+            return
+          }
+          let durationMs: number | undefined
+          if (audioMime) {
+            const bytes = await readFile(partial)
+            try {
+              durationMs = inspectAudioBuffer(bytes, audioMime).durationMs
+            } catch (err) {
+              sendJson(res, 400, { error: err instanceof Error ? err.message : '请检查音频文件。' })
+              return
+            }
+          } else if (mediaKind === 'video') await validateVideoFile(partial, mime)
           else validateImageBuffer(await readFile(partial), mime)
           if (res.destroyed) throw new Error('导入已取消。')
           await rename(partial, path)
           saved = true
           const node = await store.upsertNode({
             id: store.createNodeId('up'), kind: mediaKind, status: 'completed',
-            prompt: basename(parsedUrl.searchParams.get('fileName') ?? '本地上传素材'),
+            prompt: name, ...(audioMime && { durationMs, sha256: inspected.sha256 }),
             model: 'local-upload', params: {}, fileWorkspaceDir: workspaceDir, filePaths: [path], selectedIndex: 0,
             byteSize: size, source: 'upload', position: store.pickNextPosition(), createdAt: Date.now(),
           })
           committed = true
           sendJson(res, 200, { ok: true, node })
+        } catch (err) {
+          if (size > limit) sendJson(res, 413, { error: tooLarge })
+          else throw err
         } finally {
           await unlink(partial).catch(() => undefined)
           if (saved && !committed) await unlink(path).catch(() => undefined)
@@ -1927,6 +2043,10 @@ export function createStudioRequestHandler(
         const commaIdx = dataUri.indexOf(',')
         const header = dataUri.slice(5, commaIdx)
         const mime = header.split(';')[0] ?? 'image/png'
+        if (/^audio\//i.test(mime)) {
+          sendJson(res, 415, { error: '请从「上传素材」以文件方式导入 MP3 或 WAV 音频。' })
+          return
+        }
         const ext = inferExtensionFromMime(mime, 'png')
         const buf = Buffer.from(dataUri.slice(commaIdx + 1), 'base64')
         const source = body.source === 'frame-capture' ? 'frame-capture' : 'upload'
@@ -1982,7 +2102,7 @@ export function createStudioRequestHandler(
           return
         }
         const model = asString(body.model) || config.defaultImageModel
-        const params = { ...(asRecord(body.params) ?? {}), ...(asRecord(body.extraParams) ?? {}) }
+        const params = bindImageInputs(mergeCanvasParams(model, asRecord(body.params), asRecord(body.extraParams)), workspaceDir)
         const posObj = asRecord(body.position)
         const position =
           posObj && typeof posObj.x === 'number' && typeof posObj.y === 'number'
@@ -1999,11 +2119,10 @@ export function createStudioRequestHandler(
           requestedCount: asNumber(params.n) ?? 1,
           source: 'canvas',
           position,
-          aspectRatio: asString(params.aspect_ratio) || '1:1',
           createdAt: Date.now(),
         })
 
-        sendJson(res, 202, { ok: true, node })
+        sendJson(res, 202, { ok: true, node: store.getNode(node.id) })
         void executeCanvasNodeGraphTask({ ctx, config, store, workspaceDir, nodeId: node.id })
         return
       }
@@ -2015,15 +2134,12 @@ export function createStudioRequestHandler(
           return
         }
         const prompt = asString(body.prompt) ?? ''
-        const imagePath = asString(body.imagePath)
+        const imagePath = bindImagePath(asString(body.imagePath) ?? '', workspaceDir)
         const parentNodeIds = Array.isArray(body.parentNodeIds)
           ? body.parentNodeIds.filter((x): x is string => typeof x === 'string')
           : []
         const model = asString(body.model) || config.defaultEditModel
-        const params: Record<string, unknown> = {
-          ...(asRecord(body.params) ?? {}),
-          ...(asRecord(body.extraParams) ?? {}),
-        }
+        const params = bindImageInputs(mergeCanvasParams(model, asRecord(body.params), asRecord(body.extraParams)), workspaceDir)
         const isUpscale = model.toLowerCase().includes('nano-banana-3') && params.task === 'UPSCALE'
         if ((!prompt && !isUpscale) || (!imagePath && parentNodeIds.length === 0)) {
           sendJson(res, 400, { error: '改图需要同时提供参考图片与编辑指令（UPSCALE 超分模式可省略提示词）' })
@@ -2033,10 +2149,12 @@ export function createStudioRequestHandler(
         // If caller supplied `imagePath` without `parentNodeIds`, resolve matching canvas node or preserve `_imagePath`
         await store.ensureLoaded()
         const resolvedParentIds = [...parentNodeIds]
+        let matchedIndex: number | undefined
         if (imagePath && resolvedParentIds.length === 0) {
-          const matchedNode = store.findNodeByFilePath(imagePath)
-          if (matchedNode) {
-            resolvedParentIds.push(matchedNode.id)
+          const matched = store.findNodeOutputByFilePath(imagePath)
+          if (matched) {
+            resolvedParentIds.push(matched.node.id)
+            matchedIndex = matched.sourceIndex
           } else {
             params._imagePath = imagePath
           }
@@ -2052,7 +2170,6 @@ export function createStudioRequestHandler(
           requestedCount: 1,
           source: 'canvas',
           position: store.pickNextPosition(resolvedParentIds),
-          aspectRatio: asString(params.aspect_ratio) || '1:1',
           createdAt: Date.now(),
         })
 
@@ -2063,11 +2180,12 @@ export function createStudioRequestHandler(
               source: pid,
               target: node.id,
               role: i === 0 ? 'edit_source' : 'edit_extra',
+              sourceIndex: matchedIndex,
             })
           }
         }
 
-        sendJson(res, 202, { ok: true, node })
+        sendJson(res, 202, { ok: true, node: store.getNode(node.id) })
         void executeCanvasNodeGraphTask({
           workspaceDir,
           ctx,
@@ -2090,75 +2208,47 @@ export function createStudioRequestHandler(
           return
         }
         const model = asString(body.model) || config.defaultVideoModel
-        const params: Record<string, unknown> = {
-          ...(asRecord(body.params) ?? {}),
-          ...(asRecord(body.extraParams) ?? {}),
-          ...(asString(body.firstFramePath) ? { _firstFramePath: asString(body.firstFramePath) } : {}),
-          ...(asString(body.lastFramePath) ? { _lastFramePath: asString(body.lastFramePath) } : {}),
-          ...(asString(body.referenceImagePath)
-            ? { _referenceImagePath: asString(body.referenceImagePath) }
-            : {}),
-          ...(Array.isArray(body.referenceImagePaths)
-            ? {
-                _referenceImagePaths: body.referenceImagePaths.filter(
-                  (x): x is string => typeof x === 'string' && x.trim().length > 0,
-                ),
-              }
-            : {}),
-          ...(asString(body.inputReferencePath)
-            ? { _inputReferencePath: asString(body.inputReferencePath) }
-            : {}),
-        }
+        const params = await bindVideoInputs(mergeCanvasParams(model, asRecord(body.params), asRecord(body.extraParams), body), workspaceDir)
         const parentLinks = Array.isArray(body.parentLinks)
-          ? (body.parentLinks as Array<{ nodeId?: string; label?: string; role?: string }>)
+          ? (body.parentLinks as Array<{ nodeId?: string; label?: string; role?: string; sourceIndex?: number }>)
           : []
         const parentIds = parentLinks
           .map(l => l.nodeId)
           .filter((x): x is string => typeof x === 'string')
 
-        const node = await store.upsertNode({
+        const { node } = await store.createDraftWithEdges({
           id: store.createNodeId('vid'),
           kind: 'video',
           status: 'running',
           taskStage: 'submitting',
           prompt,
-          model,
-          params,
-          requestedCount: 1,
-          source: 'canvas',
-          position: store.pickNextPosition(parentIds),
-          aspectRatio: asString(params.ratio) || '16:9',
-          createdAt: Date.now(),
-        })
+          model, params, requestedCount: 1, source: 'canvas',
+          position: store.pickNextPosition(parentIds), createdAt: Date.now(),
+        }, parentLinks.map(link => ({
+          sourceNodeId: asString(link.nodeId) ?? '', role: asEdgeRole(link.role),
+          label: asString(link.label), sourceIndex: asNumber(link.sourceIndex),
+        })))
 
-        for (const link of parentLinks) {
-          if (link.nodeId && store.getNode(link.nodeId)) {
-            await store.connectEdge({
-              source: link.nodeId,
-              target: node.id,
-              role: asEdgeRole(link.role),
-              label: link.label,
-            })
-          }
-        }
-
-        sendJson(res, 202, { ok: true, node })
+        sendJson(res, 202, { ok: true, node: store.getNode(node.id) })
         void executeCanvasNodeGraphTask({
           workspaceDir,
           ctx,
           config,
           store,
           nodeId: node.id,
-          extraReferenceAudioUrl: asString(body.referenceAudioPath),
         })
         return
       }
 
       sendJson(res, 404, { error: `Unknown LYRouter Studio API route: ${method} ${subPath}` })
     } catch (err) {
-      sendJson(res, 500, {
+      if (err instanceof IncompleteEnhancementError) {
+        sendJson(res, 502, { error: err.message, code: err.code })
+        return
+      }
+      sendJson(res, err instanceof ReferenceContractError ? 400 : 500, {
         error: err instanceof Error ? err.message : String(err),
-        code: err instanceof ImageHostRequiredError ? 'IMAGE_HOST_REQUIRED' : 'INTERNAL_ERROR',
+        code: err instanceof ReferenceContractError ? err.code : err instanceof ImageHostRequiredError ? 'IMAGE_HOST_REQUIRED' : 'INTERNAL_ERROR',
       })
     }
   }

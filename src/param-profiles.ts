@@ -1,4 +1,127 @@
+import { audioSlots, audioSlotValue } from './audio-references.js'
 import type { LyRouterModelItem } from './client.js'
+import { safeDraftParams } from './draft-storage.js'
+
+export const SEEDANCE_26 = 'bytedance/doubao-seedance-2.6'
+export const SEEDANCE_26_FLASH = 'bytedance/doubao-seedance-2.6-flash'
+export const QWEN_IMAGE_3 = 'qwen/qwen-image-3.0'
+
+// Keep the 2.6-specific tiers and transport options scoped to exact catalog IDs.
+const seedance26Models = {
+  [SEEDANCE_26]: {
+    name: 'Seedance 2.6', tiers: ['720p', '1080p', '4k'],
+    maxImages: 30, maxVideos: 10, maxAudios: 10,
+  },
+  [SEEDANCE_26_FLASH]: {
+    name: 'Seedance 2.6 Flash', tiers: ['480p', '720p', '1080p'],
+    maxImages: 10, maxVideos: 5, maxAudios: 5,
+  },
+} as const
+
+export function seedance26Profile(id?: string) {
+  if (id === SEEDANCE_26 || id === SEEDANCE_26_FLASH) return seedance26Models[id]
+}
+
+export interface VideoReferenceProfile {
+  name: string
+  maxImages: number
+  maxVideos: number
+  maxAudios: number
+  maxTotal?: number
+  allowLastOnly?: boolean
+  audioNeedsVisual?: boolean
+  taskKey?: 'reference_task_type' | 'omni_reference_task_type'
+}
+
+const seedanceTask = 'omni_reference_task_type'
+const videoProfiles = {
+  'doubao-seedance-2.0': { name: 'Seedance 2.0', maxImages: 9, maxVideos: 3, maxAudios: 3, audioNeedsVisual: true },
+  'doubao-seedance-2.5': { name: 'Seedance 2.5', maxImages: 30, maxVideos: 10, maxAudios: 10, taskKey: seedanceTask },
+  'doubao-seedance-2.5-flash': { name: 'Seedance 2.5 Flash', maxImages: 10, maxVideos: 5, maxAudios: 5, taskKey: seedanceTask },
+  [SEEDANCE_26]: { ...seedance26Models[SEEDANCE_26], taskKey: seedanceTask },
+  [SEEDANCE_26_FLASH]: { ...seedance26Models[SEEDANCE_26_FLASH], taskKey: seedanceTask },
+  'happywan': { name: 'HappyWan', maxImages: 50, maxVideos: 10, maxAudios: 10, allowLastOnly: true, taskKey: 'reference_task_type' },
+  'wan3.0-video': { name: 'Wan 3.0', maxImages: 10, maxVideos: 5, maxAudios: 5 },
+  'magi-2': { name: 'Magi-2', maxImages: 10, maxVideos: 5, maxAudios: 5, taskKey: 'omni_reference_task_type' },
+  'minimax-h3': { name: 'MiniMax H3', maxImages: 9, maxVideos: 3, maxAudios: 3, maxTotal: 12, allowLastOnly: true },
+  // H3 Max channels advertise tail frames and general references separately.
+  // Neither capability is guaranteed by the public model ID.
+  'minimax-h3-max': { name: 'MiniMax H3 Max', maxImages: 0, maxVideos: 0, maxAudios: 0 },
+} as const satisfies Record<string, VideoReferenceProfile>
+
+// Match catalog names and supported short aliases only. A similarly named
+// preview, different publisher, or image variant must not inherit these rules.
+export function videoReferenceProfile(model: string): VideoReferenceProfile | undefined {
+  if (model === SEEDANCE_26 || model === SEEDANCE_26_FLASH) return videoProfiles[model]
+  const key = model.toLowerCase()
+  if (/^(?:bytedance\/)?doubao-seedance-2\.0(?:-fast|-mini)?$/.test(key)) return videoProfiles['doubao-seedance-2.0']
+  if (/^(?:bytedance\/)?doubao-seedance-2\.5(?:-flash)?$/.test(key)) {
+    return key.endsWith('-flash') ? videoProfiles['doubao-seedance-2.5-flash'] : videoProfiles['doubao-seedance-2.5']
+  }
+  if (isWanVideo(key)) return key.includes('happywan') ? videoProfiles.happywan : videoProfiles['wan3.0-video']
+  if (/^(?:sandai\/)?magi-2$/.test(key)) return videoProfiles['magi-2']
+  if (/^(?:minimax\/)?minimax-h3(?:-max)?$/.test(key)) {
+    return key.endsWith('-max') ? videoProfiles['minimax-h3-max'] : videoProfiles['minimax-h3']
+  }
+}
+
+export function isSeedanceVideoModel(model: string) {
+  return model.toLowerCase().includes('seedance-') && !!videoReferenceProfile(model)
+}
+
+export const SEEDANCE_FRAME_IMAGE_CONFLICT =
+  '首尾帧模式不能与普通参考图混用。请移除普通参考图，或把所有图片都设为「参考图」。'
+
+export interface VideoReferenceCounts {
+  first: number
+  last: number
+  images: number
+  videos: number
+  audios: number
+}
+
+/** Shared by the dock, retry, chat and pre-upload validation. Only count
+ * reference slots, never generated audio or the return-last-frame option. */
+export function videoReferenceError(model: string, counts: VideoReferenceCounts, task?: unknown): string | undefined {
+  const profile = videoReferenceProfile(model)
+  if (!profile) return
+  const { first, last, images, videos, audios } = counts
+  const { name, maxImages, maxVideos, maxAudios, maxTotal, taskKey } = profile
+  const frames = first + last
+  const refs = images + videos + audios
+  if (first > 1 || last > 1) return '首帧和尾帧各只能使用一张图片。'
+  if (profile === videoProfiles['minimax-h3-max'] && (last || refs)) {
+    return '当前 MiniMax H3 Max 仅支持纯文生视频或单张首帧。请移除其他素材或改用 MiniMax H3。'
+  }
+  if (last && !first && !profile.allowLastOnly) return images
+    ? '尾帧需要搭配首帧。要使用多张参考图，请把尾帧也改为「参考图」。'
+    : '使用尾帧时请同时添加首帧。'
+  if (frames && (videos || audios)) {
+    return '首尾帧不能与参考视频或参考音频混用。请移除视频和音频，或取消首尾帧。'
+  }
+  if (frames && images) return SEEDANCE_FRAME_IMAGE_CONFLICT
+  if (taskKey && task != null) {
+    const types = videoTaskOptions(model).map(option => option.value)
+    if (typeof task !== 'string' || !types.includes(task)) return name + ' 任务类型仅支持 ' + types.join('、') + '。'
+    if (frames && task !== 'auto') return '首尾帧模式请将视频任务设为「自动识别」，或取消首尾帧。'
+    if ((task === 'edit' || task === 'extend') && !videos) return '视频编辑和延长需要参考视频，请连接视频卡片。'
+    if (profile === videoProfiles.happywan) {
+      if (task === 'extend' && (images || audios)) return 'HappyWan 延长视频时仅支持参考视频，请移除参考图和音频。'
+      if (task === 'reference' && !refs) return '通用参考任务需要参考素材。文生视频请使用「自动识别」。'
+    }
+  }
+  if (images > maxImages || videos > maxVideos || audios > maxAudios) {
+    return name + ' 最多支持 ' + maxImages + ' 张参考图、' + maxVideos + ' 段视频和 ' + maxAudios + ' 段音频。'
+  }
+  if (maxTotal && refs > maxTotal) return name + ' 参考素材合计最多 ' + maxTotal + ' 份，当前为 ' + refs + ' 份。'
+  if (profile.audioNeedsVisual && audios && !images && !videos) {
+    return name + ' 使用参考音频时，请同时添加至少一张参考图或一段参考视频。'
+  }
+}
+
+export function seedanceReferenceError(model: string, counts: VideoReferenceCounts, task?: unknown) {
+  if (isSeedanceVideoModel(model)) return videoReferenceError(model, counts, task)
+}
 
 export type MediaCategory = 'image' | 'edit' | 'video'
 
@@ -48,12 +171,15 @@ export interface ResolutionTierSpec {
 export type DimensionEncodingMode =
   | 'size-pixels-or-tier'
   | 'size-pixels-only'
+  | 'optional-pixels'
   | 'aspect-ratio-and-size'
   | 'aspect-ratio-and-area'
   | 'ratio-and-size'
   | 'size-tier-only'
 
 export interface ModelDimensionConfig {
+  modelId: string
+  isVideo: boolean
   mode: DimensionEncodingMode
   ratios: RatioOptionSpec[]
   tiers: ResolutionTierSpec[]
@@ -119,14 +245,7 @@ const VIDEO_ADAPTIVE_RATIOS: RatioOptionSpec[] = [
   { value: '21:9', label: '21:9', hint: '电影', w: 21, h: 9 },
 ]
 
-const MAGI2_VIDEO_RATIOS: RatioOptionSpec[] = [
-  { value: '16:9', label: '16:9', hint: '横屏', w: 16, h: 9 },
-  { value: '9:16', label: '9:16', hint: '竖屏', w: 9, h: 16 },
-  { value: '1:1', label: '1:1', hint: '方图', w: 1, h: 1 },
-  { value: '4:3', label: '4:3', hint: '经典', w: 4, h: 3 },
-  { value: '3:4', label: '3:4', hint: '竖版', w: 3, h: 4 },
-  { value: '21:9', label: '21:9', hint: '电影', w: 21, h: 9 },
-]
+const FIXED_VIDEO_RATIOS = VIDEO_ADAPTIVE_RATIOS.filter(ratio => ratio.value !== 'adaptive')
 
 const SEEDREAM_PIXEL_MAP: Record<string, Record<string, string>> = {
   '1K': {
@@ -251,14 +370,25 @@ const SEEDANCE_VIDEO_PIXEL_MAP: Record<string, Record<string, string>> = {
   },
 }
 
-const MAGI2_VIDEO_PIXEL_MAP: Record<string, Record<string, string>> = {
-  '1080p': {
-    '16:9': '1920x1080',
-    '9:16': '1080x1920',
-    '1:1': '1440x1440',
-    '4:3': '1664x1248',
-    '3:4': '1248x1664',
-    '21:9': '2206x946',
+const VIDEO_1080P_PRESETS = {
+  '16:9': '1920x1080', '9:16': '1080x1920', '1:1': '1440x1440',
+  '4:3': '1664x1248', '3:4': '1248x1664', '21:9': '2206x946',
+}
+
+// Pixel aliases are accepted on input. Both 2.6 models submit a tier and an optional ratio.
+const SEEDANCE_26_PIXEL_MAP = {
+  '480p': {
+    '16:9': '854x480', '9:16': '480x854', '1:1': '640x640',
+    '4:3': '752x560', '3:4': '560x752', '21:9': '992x432',
+  },
+  '720p': {
+    '16:9': '1280x720', '9:16': '720x1280', '1:1': '960x960',
+    '4:3': '1112x834', '3:4': '834x1112', '21:9': '1470x630',
+  },
+  '1080p': VIDEO_1080P_PRESETS,
+  '4k': {
+    '16:9': '3840x2160', '9:16': '2160x3840', '1:1': '2880x2880',
+    '4:3': '3326x2494', '3:4': '2494x3326', '21:9': '4398x1886',
   },
 }
 
@@ -292,44 +422,67 @@ export function normalizeLegacyGemini21x9Size(
   return size
 }
 
+export function hasImageDimensionContract(model: string): boolean {
+  return model === QWEN_IMAGE_3 ||
+    /^(?:bytedance\/)?doubao-seedream-5\.(?:0-pro|5)$/i.test(model) ||
+    /^(?:openai\/)?gpt-image-2(?:\.[56]-(?:sunburst|flare))?$/i.test(model) ||
+    /^(?:minimax\/)?minimax-h3-image(?:-highspeed)?$/i.test(model) ||
+    /^(?:google\/)?gemini-(?:3(?:-pro|[.-]1-flash)-image|nano-banana-(?:2\.1|3))$/i.test(model)
+}
+
+/** Only the actual operation can restrict an image's dimensions. A reference alone cannot. */
+export function imageDimensionMode(
+  model: string, params: Record<string, unknown>, hasMask = false,
+): 'mask' | 'upscale' | 'layers' | undefined {
+  if (!hasImageDimensionContract(model)) return
+  const id = model.toLowerCase()
+  if (id.includes('nano-banana-3')) {
+    if (hasMask) return 'mask'
+    if (typeof params.task === 'string' && params.task.trim() === 'UPSCALE') return 'upscale'
+  }
+  const layers = params.layer_decomposition
+  if (id.includes('seedream') && (layers === true || layers === 'true' || layers === 1 || layers === '1')) {
+    return 'layers'
+  }
+}
+
+export function isWanVideo(modelId: string): boolean {
+  return /^(?:qwen\/)?(?:wan3\.0-video|happywan)(?:-prime)?$/i.test(modelId)
+}
+
 export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): ModelDimensionConfig {
+  return { modelId, isVideo, ...dimensionOptions(modelId, isVideo) }
+}
+
+function dimensionOptions(modelId: string, isVideo: boolean): Omit<ModelDimensionConfig, 'modelId' | 'isVideo'> {
   const lower = modelId.toLowerCase()
 
   if (isVideo) {
-    if (lower.includes('minimax-h3-max')) {
-      return {
-        mode: 'size-tier-only',
-        ratios: [],
-        tiers: [
-          { value: '480P', label: '480P 极速' },
-          { value: '768P', label: '768P 高清' },
-        ],
-        defaultTier: '768P',
-        note: 'MiniMax H3 Max 必填离散清晰度档位 size（480P / 768P），不支持 2K 与比例参数',
-      }
-    }
     if (lower.includes('minimax-h3')) {
+      const max = lower.includes('minimax-h3-max')
       return {
-        mode: 'size-tier-only',
-        ratios: [],
+        mode: 'ratio-and-size',
+        ratios: FIXED_VIDEO_RATIOS,
         tiers: [
-          { value: '480P', label: '480P 极速' },
+          { value: '480P', label: max ? '480P 极速' : '480P 兼容档' },
           { value: '768P', label: '768P 高清' },
-          { value: '2K', label: '2K 超清' },
+          ...(max ? [] : [{ value: '2K', label: '2K 超清' }]),
         ],
+        defaultRatio: '16:9',
         defaultTier: '768P',
-        note: 'MiniMax H3 必填离散清晰度档位 size（480P / 768P / 2K），不可传 1280x720',
+        note: max ? '文生视频可选固定比例，使用首帧时跟随首帧。'
+          : '使用帧图时按原图比例生成，首尾帧同时提供时跟随首帧。480P 仅部分渠道支持。',
       }
     }
     if (lower.includes('magi-2')) {
       return {
         mode: 'size-pixels-only',
-        ratios: MAGI2_VIDEO_RATIOS,
+        ratios: FIXED_VIDEO_RATIOS,
         tiers: [{ value: '1080p', label: '1080p 原生' }],
         defaultRatio: '16:9',
         defaultTier: '1080p',
-        pixelMap: MAGI2_VIDEO_PIXEL_MAP,
-        note: 'Magi-2 原生 1080p 级画质，自动映射官方 6 组精确像素 size',
+        pixelMap: { '1080p': VIDEO_1080P_PRESETS },
+        note: '原生 1080p 画质，可选 6 种比例。',
       }
     }
     if (lower.includes('happywan') || lower.includes('wan3.0') || lower.includes('wan-3') || lower.includes('happyhorse')) {
@@ -343,22 +496,43 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
         ],
         defaultRatio: 'adaptive',
         defaultTier: '720P',
-        note: '原生提交 ratio（含 adaptive 自适应）与 size（480P / 720P / 1080P）',
+        // Wan accepts short-edge pixel aliases. Reopen them as a tier and a fixed ratio.
+        ...(isWanVideo(modelId) ? { pixelMap: {
+          '480P': SEEDANCE_VIDEO_PIXEL_MAP['480p'],
+          '720P': SEEDANCE_VIDEO_PIXEL_MAP['720p'],
+          '1080P': SEEDANCE_VIDEO_PIXEL_MAP['1080p'],
+        } } : {}),
+        note: '可选固定比例或自适应比例，清晰度可单独设置。',
+      }
+    }
+    const seedance = seedance26Profile(modelId)
+    if (seedance) {
+      const labels = { '480p': '480p 极速', '720p': '720p 高清', '1080p': '1080p 超清', '4k': '4K 超高清' }
+      return {
+        mode: 'ratio-and-size',
+        ratios: VIDEO_ADAPTIVE_RATIOS,
+        tiers: seedance.tiers.map(value => ({ value, label: labels[value] })),
+        defaultRatio: 'adaptive',
+        defaultTier: '720p',
+        pixelMap: Object.fromEntries(seedance.tiers.map(tier => [tier, SEEDANCE_26_PIXEL_MAP[tier]])),
+        note: '首帧、首尾帧、编辑和延长跟随素材比例。',
       }
     }
     // Doubao Seedance 2.0 / 2.5 series & generic video models
+    const limited = /^(?:bytedance\/)?doubao-seedance-(?:2\.0-(?:fast|mini)|2\.5-flash)$/.test(lower)
     return {
       mode: 'size-pixels-or-tier',
       ratios: VIDEO_ADAPTIVE_RATIOS,
       tiers: [
         { value: '480p', label: '480p 极速' },
         { value: '720p', label: '720p 高清' },
-        { value: '1080p', label: '1080p 超清' },
+        ...(limited ? [] : [{ value: '1080p', label: '1080p 超清' }]),
       ],
       defaultRatio: 'adaptive',
       defaultTier: '720p',
+      // Keep 1080p for reverse lookup of older cards. Only tiers listed above may be sent.
       pixelMap: SEEDANCE_VIDEO_PIXEL_MAP,
-      note: '自适应比例时直接提交清晰度档位 size；指定比例时自动换算对应短边像素尺寸',
+      note: '自适应时只指定清晰度。选定比例后自动换算像素尺寸。',
     }
   }
 
@@ -375,7 +549,7 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
       defaultRatio: 'auto',
       defaultTier: '2K',
       pixelMap: SEEDREAM_PIXEL_MAP,
-      note: 'Seedream 官方支持 1K / 1.5K / 2K（无 4K）；指定比例时自动换算 >= 921,600 像素的合法 size',
+      note: '最高支持 2K。选定比例后自动换算尺寸，总像素不少于 921,600。',
     }
   }
   if (lower.includes('gemini-nano-banana-3')) {
@@ -390,7 +564,7 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
       ],
       defaultRatio: 'auto',
       defaultTier: '1K',
-      note: 'Nano Banana 3 原生支持 1K / 2K / 4K / 8K；直接超分 (UPSCALE) 至 8K 要求源图 ≥ 2.1MP（1K 源图请先超分 2K 再连线超分 8K）',
+      note: '直接超分至 8K 需要至少 210 万像素的原图。1K 原图请先超分至 2K，再用新图超分至 8K。',
     }
   }
   if (lower.includes('gemini')) {
@@ -405,7 +579,7 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
       defaultRatio: 'auto',
       defaultTier: '1K',
       pixelMap: GEMINI_PIXEL_MAP,
-      note: 'LYRouter 网关将精确像素 size 自动转换为 Gemini 原生 aspectRatio + imageSize（1K / 2K / 4K）',
+      note: '像素尺寸将转换为 Gemini 支持的比例和清晰度档位。',
     }
   }
   if (lower.includes('gpt-image')) {
@@ -419,7 +593,7 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
       defaultRatio: '1:1',
       defaultTier: 'standard',
       pixelMap: GPT_IMAGE_PIXEL_MAP,
-      note: 'GPT-Image 仅接受宽高均为 16 倍数的精确像素 size（总像素 1MP~8.3MP）',
+      note: '指定尺寸时，宽和高均需为 16 的倍数。历史卡片可保留自动尺寸。',
     }
   }
   if (lower.includes('minimax-h3-image')) {
@@ -433,7 +607,20 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
       ],
       defaultRatio: 'auto',
       defaultTier: '4K',
-      note: 'MiniMax H3 Image 使用互斥组合 aspect_ratio + area（1K / 2K / 4K），自动省略冲突的 size',
+      note: '可选比例和清晰度，或单独指定像素宽高。使用原提示词时需固定比例或宽高。',
+    }
+  }
+  if (modelId === QWEN_IMAGE_3) {
+    return {
+      mode: 'optional-pixels',
+      ratios: STANDARD_IMAGE_RATIOS,
+      tiers: [
+        { value: '1K', label: '1K 标准' },
+        { value: '2K', label: '2K 高清' },
+      ],
+      defaultRatio: 'auto',
+      pixelMap: { '1K': SEEDREAM_PIXEL_MAP['1K'], '2K': SEEDREAM_PIXEL_MAP['2K'] },
+      note: '单选清晰度时比例默认为 1:1，单选比例时清晰度默认为 1K。',
     }
   }
   if (lower.includes('qwen-image')) {
@@ -447,7 +634,7 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
       defaultRatio: 'auto',
       defaultTier: '1K',
       pixelMap: SEEDREAM_PIXEL_MAP,
-      note: 'Qwen Image 2.0 支持 1K / 2K 或像素宽高 size',
+      note: '可选 1K 或 2K，也可指定像素宽高。',
     }
   }
   return {
@@ -463,6 +650,77 @@ export function resolveModelDimensionConfig(modelId: string, isVideo: boolean): 
   }
 }
 
+export function normalizePixels(size: string): string | undefined {
+  const pixels = /^(\d+)[x*×](\d+)$/i.exec(size.trim())
+  if (!pixels) return
+  const width = Number(pixels[1]), height = Number(pixels[2])
+  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0)) return
+  return `${width}x${height}`
+}
+
+export function findPixelPreset(config: Pick<ModelDimensionConfig, 'pixelMap'>, size: string) {
+  const sizeKey = normalizePixels(size)
+  if (!sizeKey) return
+  // Presets have nominal ratios: Qwen's 1536x640 is 21:9 and Gemini's 1376x768 is 16:9.
+  for (const [tier, map] of Object.entries(config.pixelMap ?? {})) {
+    const preset = Object.entries(map).find(([, px]) => px === sizeKey)
+    if (preset) return { tier, ratio: preset[0] }
+  }
+}
+
+/** Earlier Flash drafts used the generic short-edge table. Never advertise or submit those aliases. */
+export function legacyFlashPreset(model: string, size: string) {
+  if (model !== SEEDANCE_26_FLASH) return
+  const old = findPixelPreset({ pixelMap: SEEDANCE_VIDEO_PIXEL_MAP }, size)
+  if (old && !findPixelPreset({ pixelMap: SEEDANCE_26_PIXEL_MAP }, size)) return old
+}
+
+export function savedPixelPreset(config: ModelDimensionConfig, size: string) {
+  return findPixelPreset(config, size) ?? legacyFlashPreset(config.modelId, size)
+}
+
+export function ratioFromPixels(size: string, pixelMap: ModelDimensionConfig['pixelMap']): string | undefined {
+  const key = normalizePixels(size)
+  if (!key) return
+  const preset = findPixelPreset({ pixelMap }, key)
+  if (preset) return preset.ratio
+  const [width, height] = key.split('x').map(Number)
+  let a = width, b = height
+  while (b) [a, b] = [b, a % b]
+  return `${width / a}:${height / a}`
+}
+
+/** Recover the requested canvas ratio without adding metadata to the model payload. */
+export function resolveCanvasImageRatio(
+  model: string, params: Record<string, unknown>, useModelDefault = false,
+): string | undefined {
+  const config = resolveModelDimensionConfig(model, false)
+  const rawSize = params.size ?? params.resolution
+  const size = typeof rawSize === 'string' ? rawSize.trim() : ''
+  const normalized = normalizeLegacyGemini21x9Size(model, normalizePixels(size) ?? size, params) ?? size
+  const pixelRatio = ratioFromPixels(normalized, config.pixelMap)
+  if (imageDimensionMode(model, params)) return 'auto'
+  // Pixel-based models submit the exact size, even when a UI hint is stale.
+  if (config.mode !== 'aspect-ratio-and-area' && pixelRatio) return pixelRatio
+  // Legacy MiniMax requests with area used that field instead of size.
+  if (config.mode === 'aspect-ratio-and-area' && typeof params.area === 'string' && params.area.trim()) {
+    const ratio = typeof params.aspect_ratio === 'string' ? params.aspect_ratio.trim() : ''
+    return ratio || config.defaultRatio
+  }
+  if (config.mode === 'aspect-ratio-and-area' && pixelRatio) return pixelRatio
+  if (size.toLowerCase() === 'auto' && config.mode === 'size-pixels-only') return 'auto'
+  const squareTier = config.mode === 'optional-pixels' && config.tiers.some(t => t.value === size.toUpperCase())
+  for (const raw of [params.aspect_ratio, params.ratio, !size && params._uiRatio]) {
+    if (typeof raw !== 'string') continue
+    const ratio = raw.trim()
+    if (/^[1-9]\d*:[1-9]\d*$/.test(ratio)) return ratio
+    if (ratio === 'auto') return squareTier ? '1:1' : 'auto'
+  }
+  if (config.mode === 'optional-pixels') return squareTier ? '1:1' : 'auto'
+  if (!size && params._uiModelDefault === true) return 'auto'
+  return pixelRatio ?? (size || useModelDefault ? config.defaultRatio : undefined)
+}
+
 /**
  * Translates a (ratio, tier) UI selection into the exact official LYRouter API parameter patch.
  */
@@ -472,10 +730,16 @@ export function resolveDimensionApiPatch(
   tier: string | undefined,
 ): { size?: string; aspect_ratio?: string; area?: string; ratio?: string } {
   const effRatio = ratio || config.defaultRatio
-  const effTier = tier || config.defaultTier
+  const namedTier = config.isVideo && tier
+    ? config.tiers.find(t => t.value.toLowerCase() === tier.trim().toLowerCase())?.value : undefined
+  const effTier = namedTier || tier || config.defaultTier
   const isAutoRatio = !effRatio || effRatio === 'auto' || effRatio === 'adaptive'
 
   switch (config.mode) {
+    case 'optional-pixels': {
+      if (isAutoRatio && !effTier) return {}
+      return { size: config.pixelMap?.[effTier || '1K']?.[isAutoRatio ? '1:1' : effRatio!] }
+    }
     case 'size-tier-only':
       return { size: effTier }
     case 'size-pixels-only': {
@@ -627,6 +891,7 @@ function getVideoDurationSpec(modelId: string): ParamFieldSpec {
     }
   }
   if (lower.includes('seedance')) {
+    const seedance = seedance26Profile(modelId)
     return {
       key: 'seconds',
       label: '视频时长',
@@ -636,13 +901,16 @@ function getVideoDurationSpec(modelId: string): ParamFieldSpec {
       min: 4,
       max: 30,
       options: [
+        ...(seedance ? [{ value: -1, label: '自动 (-1)' }] : []),
         { value: 5, label: '5 秒' },
         { value: 10, label: '10 秒' },
         { value: 15, label: '15 秒' },
         { value: 20, label: '20 秒' },
         { value: 30, label: '30 秒' },
       ],
-      description: 'Seedance 2.5 系列支持 4~30 整秒（视频编辑任务自动跟随源视频时长）',
+      description: seedance
+        ? seedance.name + ' 支持 4–30 整秒或自动，编辑跟随源视频时长'
+        : 'Seedance 2.5 系列支持 4~30 整秒（视频编辑任务自动跟随源视频时长）',
     }
   }
   if (lower.includes('happyhorse')) {
@@ -679,16 +947,56 @@ function getVideoDurationSpec(modelId: string): ParamFieldSpec {
   }
 }
 
+// Use the same scalar fields for submission and replay. The canvas stores the
+// prompt and ordered sources separately, never the temporary upload URLs here.
+const SEEDANCE_26_OPTIONS = [
+  'seconds', 'size', 'ratio', 'generate_audio', 'omni_reference_task_type',
+  'watermark', 'return_last_frame', 'seed', 'output_format',
+]
+const QWEN_IMAGE_3_OPTIONS = [
+  'size', 'n', 'negative_prompt', 'prompt_extend', 'prompt_extend_mode',
+  'enable_thinking', 'watermark', 'seed', 'response_format',
+]
+
+export type CanvasOptions = Record<string, string | number | boolean>
+export function canvasOptions(payload: Record<string, unknown>, catalogFields?: readonly string[]): CanvasOptions {
+  // Only replayable scalar generation options. Media slots are rebuilt from the
+  // graph and local reference paths, never copied from an encoded API request.
+  const result: CanvasOptions = {}
+  for (const [key, value] of Object.entries(payload)) {
+    if (!CANVAS_OPTIONS.has(key)) {
+      // Models outside the built-in profiles can advertise their own scalar
+      // controls. Keep those settings, never request metadata or media slots.
+      if (!catalogFields?.includes(key) || /^_|^(?:model|prompt|content|mask|first_frame|last_frame|input_reference)$|(?:image|audio|video|url|path|base64|reference)/i.test(key)) continue
+      if (typeof value === 'string' && /^\s*(?:https?:|data:)/i.test(value)) continue
+    }
+    if (typeof value === 'boolean' || typeof value === 'number' ||
+        (typeof value === 'string' && !/^\s*data:/i.test(value))) result[key] = value
+  }
+  return catalogFields ? safeDraftParams(result) as CanvasOptions : result
+}
+
+const CANVAS_OPTIONS = new Set([
+  ...SEEDANCE_26_OPTIONS, ...QWEN_IMAGE_3_OPTIONS,
+  'aspect_ratio', 'area', 'quality', 'background', 'output_compression', 'moderation',
+  'disable_prompt_enhanced', 'aigc_watermark', 'task', 'layer_decomposition',
+  'reference_task_type', 'enhance_prompt',
+])
+
 /** Official LYRouter gateway contract params per model family (correcting missing/legacy `/v1/models` entries). */
 function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): string[] {
   const lower = model.id.toLowerCase()
 
   if (isVideo) {
+    // Family defaults can also match previews and other publishers. Audio
+    // input is advertised only for IDs with explicit reference limits.
+    const audioFields = videoReferenceProfile(model.id)?.maxAudios ? ['reference_audio'] : []
     if (lower.includes('minimax-h3-max')) {
       return [
         'prompt',
         'seconds',
         'size',
+        'ratio',
         'first_frame',
         'watermark',
       ]
@@ -698,11 +1006,12 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'prompt',
         'seconds',
         'size',
+        'ratio',
         'first_frame',
         'last_frame',
         'reference_image',
         'input_reference',
-        'reference_audio',
+        ...audioFields,
         'watermark',
       ]
     }
@@ -720,7 +1029,7 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'last_frame',
         'reference_image',
         'input_reference',
-        'reference_audio',
+        ...audioFields,
       ]
     }
     if (lower.includes('happywan')) {
@@ -733,7 +1042,7 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'last_frame',
         'input_reference',
         'reference_image',
-        'reference_audio',
+        ...audioFields,
         'reference_task_type',
         'generate_audio',
         'watermark',
@@ -750,12 +1059,18 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'last_frame',
         'reference_image',
         'input_reference',
-        'reference_audio',
+        ...audioFields,
         'generate_audio',
         'prompt_extend',
         'seed',
         'watermark',
         'return_last_frame',
+      ]
+    }
+    if (seedance26Profile(model.id)) {
+      return [
+        'prompt', 'first_frame', 'last_frame', 'reference_image', 'input_reference', ...audioFields,
+        ...SEEDANCE_26_OPTIONS,
       ]
     }
     if (lower.includes('seedance-2.5')) {
@@ -767,6 +1082,7 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'last_frame',
         'reference_image',
         'input_reference',
+        ...audioFields,
         'generate_audio',
         'watermark',
         'output_format',
@@ -783,6 +1099,7 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'last_frame',
         'reference_image',
         'input_reference',
+        ...audioFields,
         'generate_audio',
         'watermark',
         'return_last_frame',
@@ -859,6 +1176,7 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
       return [
         'prompt',
         'images',
+        'size',
         'aspect_ratio',
         'area',
         'n',
@@ -868,6 +1186,9 @@ function getOfficialGatewayParams(model: LyRouterModelItem, isVideo: boolean): s
         'disable_prompt_enhanced',
         'aigc_watermark',
       ]
+    }
+    if (model.id === QWEN_IMAGE_3) {
+      return ['prompt', 'image', ...QWEN_IMAGE_3_OPTIONS]
     }
     if (lower.includes('qwen-image')) {
       return [
@@ -901,6 +1222,17 @@ export function applyWatermark(
   delete payload.watermark
   delete payload.aigc_watermark
   if (field) payload[field] = typeof choice === 'boolean' ? choice : false
+}
+
+export function videoTaskOptions(modelId: string) {
+  const automatic = { value: 'auto', label: '自动识别' }
+  if (modelId.toLowerCase().includes('magi-2')) return [automatic]
+  return [
+    automatic,
+    { value: 'reference', label: '通用参考' },
+    { value: 'edit', label: '视频编辑（沿用源时长）' },
+    { value: 'extend', label: '视频延长' },
+  ]
 }
 
 /** Known field definitions keyed by LYRouter official gateway parameter name. */
@@ -953,7 +1285,9 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
         control: 'select',
         min: 1,
         max: maxN,
-        options: opts,
+        options: model.id === QWEN_IMAGE_3
+          ? Array.from({ length: maxN }, (_, i) => ({ value: i + 1, label: `${i + 1} 张` }))
+          : opts,
         description: `单次并发生成数量（该模型支持 1~${maxN} 张）`,
       }
     }
@@ -973,7 +1307,8 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
         label: '尾帧图 (Last Frame)',
         tier: 'reference',
         control: 'file-image',
-        description: '视频结尾关键帧图片（官方要求必须同时提供首帧图）',
+        description: videoReferenceProfile(model.id)?.allowLastOnly
+          ? '可单独指定尾帧，也可与首帧配对。' : '指定尾帧时请同时提供首帧。',
       }
     case 'reference_image':
       return {
@@ -986,7 +1321,7 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
     case 'input_reference':
       return {
         key: 'input_reference',
-        label: '参考视频 (Input Reference)',
+        label: '参考视频',
         tier: 'reference',
         control: 'file-image',
         description: '参考视频公网 HTTPS URL（视频生视频 / 风格运镜参考）',
@@ -994,10 +1329,10 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
     case 'mask':
       return {
         key: 'mask',
-        label: '重绘遮罩 (Mask)',
+        label: '重绘蒙版',
         tier: 'reference',
         control: 'file-image',
-        description: '与底图同尺寸的二值 PNG 遮罩图',
+        description: '与底图同尺寸的二值 PNG 蒙版',
       }
     case 'reference_audio':
       return {
@@ -1015,7 +1350,7 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
         label: '视频声音',
         tier: 'primary',
         control: 'boolean',
-        description: '控制生成视频是否带同步环境音/人声配音 (generate_audio)',
+        description: '为视频生成同步环境音或配音',
       }
     case 'return_last_frame':
       return {
@@ -1028,11 +1363,11 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
     case 'seed':
       return {
         key: 'seed',
-        label: '随机种子 (Seed)',
+        label: '随机种子',
         tier: 'advanced',
         control: 'number',
-        min: idLower.includes('wan3.0') || idLower.includes('wan-3') ? -1 : 0,
-        max: 2147483647,
+        min: seedance26Profile(model.id) || idLower.includes('wan3.0') || idLower.includes('wan-3') ? -1 : 0,
+        max: seedance26Profile(model.id) ? 4294967295 : 2147483647,
         placeholder: '留空随机，填整数可复现',
         description: '固定随机种子以复现画面构图与动态',
       }
@@ -1048,15 +1383,15 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
     case 'disable_prompt_enhanced':
       return {
         key: 'disable_prompt_enhanced',
-        label: '关闭提示词改写',
+        label: '使用原提示词',
         tier: 'advanced',
         control: 'boolean',
-        description: '勾选后严格忠实原提示词，不做自动扩写',
+        description: '开启后需指定固定比例或像素宽高。',
       }
     case 'negative_prompt':
       return {
         key: 'negative_prompt',
-        label: '反向提示词 (Negative)',
+        label: '反向提示词',
         tier: 'advanced',
         control: 'text',
         placeholder: '输入希望画面中避免出现的元素...',
@@ -1068,7 +1403,7 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
         label: '图层分解输出',
         tier: 'advanced',
         control: 'boolean',
-        description: 'Seedream 专属：将单张输入图拆解为透明前景图层与背景底图',
+        description: '将一张底图拆分为透明前景图层和背景底图。',
       }
     case 'background':
       return {
@@ -1128,7 +1463,7 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
         max: 100,
         step: 1,
         defaultValue: 95,
-        description: 'MiniMax H3 Image 专属：JPEG/WebP 压缩质量（0~100，默认 95）',
+        description: 'JPEG 或 WebP 的压缩质量为 0～100，默认 95。',
       }
     case 'moderation':
       return {
@@ -1154,27 +1489,21 @@ function buildKnownFieldSpec(paramKey: string, model: LyRouterModelItem, isVideo
         ],
         description: '选择任务模式。高清超分需要参考图，沿用原图比例，无需填写提示词。',
       }
-    case 'omni_reference_task_type':
+    case 'enable_thinking':
+      return { key: paramKey, label: '开启思考', tier: 'advanced', control: 'boolean' }
+    case 'prompt_extend_mode':
       return {
-        key: 'omni_reference_task_type',
-        label: '全模态参考任务类型',
-        tier: 'advanced',
-        control: 'select',
-        options: [
-          { value: 'subject', label: 'subject (主体保持)' },
-          { value: 'edit', label: 'edit (视频编辑，自动省略时长)' },
-          { value: 'extend', label: 'extend (视频续写)' },
-        ],
-        description: 'Seedance 2.5 / Magi-2 专属：edit / extend 必须连入参考素材',
+        key: paramKey, label: '提示词扩展模式', tier: 'advanced', control: 'select',
+        options: [{ value: 'direct', label: '直接扩展' }, { value: 'agent', label: 'Agent（仅文生图）' }],
       }
+    case 'omni_reference_task_type':
     case 'reference_task_type':
       return {
-        key: 'reference_task_type',
-        label: '多参考任务类型',
-        tier: 'advanced',
-        control: 'text',
-        placeholder: '如 subject / style / motion',
-        description: 'HappyWan 专属多模态参考控制意图',
+        key: paramKey, label: '视频任务', tier: 'advanced', control: 'select',
+        options: videoTaskOptions(model.id),
+        description: idLower.includes('magi-2') ? 'Magi-2 仅支持自动识别任务。'
+          : idLower.includes('happywan') ? '编辑需要参考视频，延长时仅可使用视频。帧图任务请选择自动识别。'
+          : '编辑和延长都需要参考视频。首尾帧不能与其他素材混用。',
       }
     case 'watermark':
     case 'aigc_watermark':
@@ -1278,7 +1607,8 @@ export function resolveModelParamProfile(model: LyRouterModelItem): ModelParamPr
 
   return {
     id: model.id,
-    displayName: model.display_name || model.id,
+    displayName: model.id === SEEDANCE_26_FLASH && !/flash/i.test(model.display_name ?? '')
+      ? seedance26Models[SEEDANCE_26_FLASH].name : model.display_name || model.id,
     categories,
     apiTypes: apis,
     inputModalities: inputs,
@@ -1289,6 +1619,55 @@ export function resolveModelParamProfile(model: LyRouterModelItem): ModelParamPr
     referenceFields,
     advancedFields,
     prefersPublicUrl,
+  }
+}
+
+// Keep the public role fields intact until preflight, even for unsupported
+// combinations. Advanced JSON must not overwrite paths restored from a draft.
+export function canvasExtraParams(model: string, extra: Record<string, unknown>) {
+  if (!videoReferenceProfile(model)) return extra
+  if (model !== SEEDANCE_26_FLASH) {
+    // Older boards accepted duration as an alias. Expose it to the same
+    // picker and conflict checks as seconds before either side merges JSON.
+    const { duration, ...fields } = extra
+    if (duration != null && !Object.hasOwn(fields, 'seconds')) fields.seconds = duration
+    return Object.fromEntries(Object.entries(fields).filter(([key]) => !key.startsWith('_')))
+  }
+  // Flash uses flat slots. Do not promote legacy aliases such as duration.
+  const allowed = new Set([...getOfficialGatewayParams({ id: model }, true), 'resolution', 'aspect_ratio', 'mode'])
+  allowed.delete('prompt')
+  return Object.fromEntries(Object.entries(extra).filter(([key]) => allowed.has(key)))
+}
+
+// Advanced JSON may fill empty slots, but must never replace a chosen task or reorder its inputs.
+export function videoOverrideError(model: string, params: Record<string, unknown>, extra?: Record<string, unknown>) {
+  if (!extra) return
+  const profile = videoReferenceProfile(model)
+  if (!profile) return
+  if (model === SEEDANCE_26_FLASH) {
+    for (const key of ['watermark', 'return_last_frame', 'seed', 'output_format']) {
+      if (params[key] != null && Object.hasOwn(extra, key) && params[key] !== extra[key]) {
+        return `扩展 JSON 中的 ${key} 与当前选择冲突，请只保留一处设置。`
+      }
+    }
+  }
+  const { taskKey } = profile
+  if (Object.hasOwn(extra, 'reference_audio') && Array.isArray(params._audioSlots) && params._audioSlots.length) {
+    const original = audioSlots(params).map(audioSlotValue)
+    const raw = extra.reference_audio
+    const supplied = (Array.isArray(raw) ? raw : [raw]).map(v => typeof v === 'string' ? v.trim() : v)
+    if (original.some(v => !v) || JSON.stringify(original) !== JSON.stringify(supplied)) {
+      return '扩展 JSON 中的 reference_audio 与当前选择冲突，请只保留一处设置。'
+    }
+  }
+  for (const key of [taskKey, 'first_frame', 'last_frame', 'reference_image', 'input_reference', 'reference_audio']) {
+    if (!key || params[key] == null || !Object.hasOwn(extra, key)) continue
+    const list = (value: unknown) => (Array.isArray(value) ? value : [value]).map(v => typeof v === 'string' ? v.trim() : v)
+    const same = key === taskKey ? params[key] === extra[key]
+      : JSON.stringify(list(params[key])) === JSON.stringify(list(extra[key]))
+    if (!same) {
+      return `扩展 JSON 中的 ${key} 与当前选择冲突，请只保留一处设置。`
+    }
   }
 }
 

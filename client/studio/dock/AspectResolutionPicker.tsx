@@ -3,10 +3,43 @@ import { resolveDimensionApiPatch } from '../../../src/param-profiles.js'
 import { ChevronDown, Maximize2 } from 'lucide-react'
 import type { ModelDimensionConfig, RatioOptionSpec } from '../types.js'
 
+import {
+  dockDimensionPatch, dockSelection, inferSelectedFromParams, SOURCE_LABELS, type DimensionSource,
+} from '../../../src/canvas-dimensions.js'
+export { inferSelectedFromParams, resolveDockDimensions } from '../../../src/canvas-dimensions.js'
+
 interface Props {
+  source?: DimensionSource
   config: ModelDimensionConfig
   paramValues: Record<string, unknown>
+  hasExtraDimensions?: boolean
   onApplyDimensionParams: (patch: Record<string, unknown>) => void
+}
+
+// Describe only the mapped fields. A partial selection can have a ratio but
+// no size, and an automatic ratio can still carry a specific resolution.
+function describeSelection(
+  patch: ReturnType<typeof dockDimensionPatch>, sourceLabel?: string, unsupportedTier?: string,
+) {
+  if (unsupportedTier) return { summary: '请重新选择清晰度档位', details: '原清晰度档位不可用' }
+  const fields = Object.entries(patch).filter(([, value]) => value)
+  const details = fields.map(([key, value]) => `${key}="${value}"`).join(' · ') || '未传画幅字段（使用模型默认）'
+  const { size, area, aspect_ratio, ratio } = patch
+  const level = area ?? size
+  const framing = aspect_ratio ?? ratio
+  let summary: string
+  if (sourceLabel) {
+    summary = [sourceLabel, level === 'auto' ? '自动' : level].filter(Boolean).join(' · ')
+  } else if (size && /^\d+x\d+$/.test(size)) {
+    summary = size.replace('x', ' × ')
+  } else if (framing && framing !== 'auto' && framing !== 'adaptive') {
+    summary = framing + ' · ' + (level || '默认清晰度')
+  } else if (level && level !== 'auto') {
+    summary = (framing === 'adaptive' ? '自适应比例' : '自动比例') + ' · ' + level
+  } else {
+    summary = '由模型自动决定'
+  }
+  return { summary, details }
 }
 
 function computeBoxDims(w?: number, h?: number, maxSide = 22): { width: number; height: number } {
@@ -19,66 +52,6 @@ function computeBoxDims(w?: number, h?: number, maxSide = 22): { width: number; 
     width: Math.max(6, Math.round(w * scale * 10) / 10),
     height: Math.max(6, Math.round(h * scale * 10) / 10),
   }
-}
-
-function inferSelectedFromParams(
-  config: ModelDimensionConfig,
-  paramValues: Record<string, unknown>,
-): { ratio?: string; tier?: string } {
-  const uiRatio = typeof paramValues._uiRatio === 'string' ? paramValues._uiRatio : undefined
-  const uiTier = typeof paramValues._uiTier === 'string' ? paramValues._uiTier : undefined
-
-  const validRatioSet = new Set(config.ratios.map(r => r.value))
-  const validTierSet = new Set(config.tiers.map(t => t.value))
-
-  let ratio = uiRatio && validRatioSet.has(uiRatio) ? uiRatio : undefined
-  let tier = uiTier && validTierSet.has(uiTier) ? uiTier : undefined
-
-  const rawRatio =
-    typeof paramValues.aspect_ratio === 'string'
-      ? paramValues.aspect_ratio
-      : typeof paramValues.ratio === 'string'
-        ? paramValues.ratio
-        : undefined
-  const rawArea = typeof paramValues.area === 'string' ? paramValues.area : undefined
-  const rawSize = typeof paramValues.size === 'string' ? paramValues.size : undefined
-
-  if (!ratio && rawRatio && validRatioSet.has(rawRatio)) {
-    ratio = rawRatio
-  }
-  if (!tier && rawArea && validTierSet.has(rawArea)) {
-    tier = rawArea
-  }
-  if (!tier && rawSize) {
-    tier = config.tiers.find(item => item.value.toLowerCase() === rawSize.toLowerCase())?.value
-  }
-
-  // Reverse-lookup pixel `size` in pixelMap if needed
-  if ((!ratio || !tier) && rawSize && config.pixelMap) {
-    for (const [tKey, rMap] of Object.entries(config.pixelMap)) {
-      for (const [rKey, px] of Object.entries(rMap)) {
-        if (px.toLowerCase() === rawSize.toLowerCase()) {
-          if (!tier && validTierSet.has(tKey)) tier = tKey
-          if (!ratio && validRatioSet.has(rKey)) ratio = rKey
-        }
-      }
-    }
-  }
-
-  return {
-    ratio: ratio ?? config.defaultRatio,
-    tier: tier ?? config.defaultTier,
-  }
-}
-
-// The displayed fallback tier must also be used on submission, including migrated
-// drafts that still contain the other mode's size. Advanced JSON stays explicit.
-export function resolveDockDimensions(config: ModelDimensionConfig, params: Record<string, unknown>) {
-  const { ratio, tier } = inferSelectedFromParams(config, params)
-  const { size, aspect_ratio, area, ratio: _ratio, resolution, ...rest } = params
-  if ('_uiTier' in rest) rest._uiTier = tier
-  if ('_uiRatio' in rest) rest._uiRatio = ratio
-  return { ...rest, ...resolveDimensionApiPatch(config, ratio, tier) }
 }
 
 function WireframeBox({
@@ -101,28 +74,17 @@ function WireframeBox({
   )
 }
 
-export function AspectResolutionPicker({ config, paramValues, onApplyDimensionParams }: Props) {
+export function AspectResolutionPicker({ config, paramValues, source, hasExtraDimensions, onApplyDimensionParams }: Props) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
 
-  const { ratio: activeRatio, tier: activeTier } = useMemo(
-    () => inferSelectedFromParams(config, paramValues),
-    [config, paramValues],
-  )
-
-  const activeRatioSpec = useMemo(
-    () => config.ratios.find(r => r.value === activeRatio),
-    [config.ratios, activeRatio],
-  )
-  const activeTierSpec = useMemo(
-    () => config.tiers.find(t => t.value === activeTier),
-    [config.tiers, activeTier],
-  )
-
-  const apiPreview = useMemo(
-    () => resolveDimensionApiPatch(config, activeRatio, activeTier),
-    [config, activeRatio, activeTier],
-  )
+  const selection = dockSelection(config, paramValues, source)
+  const { ratio: activeRatio, tier: activeTier, customSize, unsupportedTier } = selection
+  const activeRatioSpec = config.ratios.find(r => r.value === activeRatio)
+  const activeTierSpec = config.tiers.find(t => t.value === activeTier)
+  const apiPreview = dockDimensionPatch(config, selection, source)
+  const sourceLabel = source && SOURCE_LABELS[source]
 
   useEffect(() => {
     if (!open) return
@@ -132,7 +94,11 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
       }
     }
     const handleKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setOpen(false)
+      if (ev.key !== 'Escape' || ev.isComposing) return
+      ev.preventDefault()
+      ev.stopPropagation()
+      setOpen(false)
+      if (rootRef.current?.contains(document.activeElement)) triggerRef.current?.focus()
     }
     document.addEventListener('mousedown', handleOutside)
     document.addEventListener('keydown', handleKey)
@@ -143,8 +109,15 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
   }, [open])
 
   const commitSelection = (nextRatio: string | undefined, nextTier: string | undefined) => {
+    // A tier change while locked must not erase the user's regular framing.
+    if (source) nextRatio = inferSelectedFromParams(config, paramValues).ratio
+    if (config.mode === 'optional-pixels') {
+      if (nextRatio === 'auto') nextTier = undefined
+      else nextTier ??= '1K'
+    }
     const apiPatch = resolveDimensionApiPatch(config, nextRatio, nextTier)
     onApplyDimensionParams({
+      _uiModelDefault: undefined,
       _uiRatio: nextRatio,
       _uiTier: nextTier,
       // Explicitly clear mutually exclusive dimension fields so switching never leaves stale keys
@@ -157,33 +130,37 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
   }
 
   const triggerText = useMemo(() => {
+    if (customSize) return customSize
     const parts: string[] = []
-    if (config.ratios.length > 0 && activeRatioSpec) {
-      parts.push(activeRatioSpec.label)
+    if (sourceLabel) parts.push(sourceLabel)
+    else if (activeRatio) parts.push(activeRatioSpec?.label ?? (activeRatio === 'auto' ? '自动' : activeRatio))
+    if (unsupportedTier) {
+      // Unrecognized values may be arbitrary user JSON. Only echo a tier or pixel size.
+      parts.push(/^\d+(?:\.\d+)?(?:[pk]|x\d+)$/i.test(unsupportedTier) ? unsupportedTier + ' 不可用' : '档位不可用')
+      return parts.join(' · ')
     }
+    if (activeTier === 'auto') parts.push('自动')
     if (config.tiers.length > 0 && activeTierSpec) {
       const shortTier = activeTierSpec.label.split(' ')[0] || activeTierSpec.value
       parts.push(shortTier)
     }
     return parts.join(' · ') || '画幅规格'
-  }, [activeRatioSpec, activeTierSpec, config.ratios.length, config.tiers.length])
+  }, [activeRatio, activeRatioSpec, activeTier, activeTierSpec, unsupportedTier, customSize, sourceLabel, config.tiers.length])
 
-  const previewSummary = useMemo(() => {
-    const entries = Object.entries(apiPreview).filter(([, v]) => v !== undefined && v !== '')
-    if (entries.length === 0) return '使用模型默认规格'
-    return entries.map(([k, v]) => `${k}="${v}"`).join(' · ')
-  }, [apiPreview])
+  const { summary, details } = describeSelection(apiPreview, sourceLabel, unsupportedTier)
 
   return (
     <div ref={rootRef} className="ratio-picker-root">
       <button
+        ref={triggerRef}
         type="button"
         className={`ratio-trigger-pill ${open ? 'open' : ''}`}
         onClick={() => setOpen(v => !v)}
-        title={`点击直观选择画面比例与清晰度档位（当前提交: ${previewSummary}）`}
+        aria-expanded={open}
+        title={`所选规格 · ${summary}`}
       >
         <span className="ratio-trigger-stage">
-          {config.ratios.length > 0 ? (
+          {!source && config.ratios.length > 0 ? (
             <WireframeBox spec={activeRatioSpec} maxSide={15} active />
           ) : (
             <Maximize2 size={12} color="#a5b4fc" />
@@ -195,7 +172,7 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
 
       {open && (
         <div className="ratio-popover" onClick={e => e.stopPropagation()}>
-          {config.ratios.length > 0 && (
+          {!source && config.ratios.length > 0 && (
             <div className="ratio-section">
               <div className="ratio-section-title">画面比例</div>
               <div className="ratio-grid">
@@ -204,6 +181,7 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
                   return (
                     <button
                       key={r.value}
+                      disabled={Boolean(unsupportedTier)}
                       type="button"
                       className={`ratio-card ${selected ? 'selected' : ''}`}
                       onClick={() => commitSelection(r.value, activeTier)}
@@ -225,13 +203,13 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
               <div className="ratio-section-title">分辨率 / 清晰度档位</div>
               <div className="tier-pill-row">
                 {config.tiers.map(t => {
-                  const selected = t.value === activeTier
+                  const selected = !unsupportedTier && t.value === activeTier
                   return (
                     <button
                       key={t.value}
                       type="button"
                       className={`tier-pill ${selected ? 'selected' : ''}`}
-                      onClick={() => commitSelection(activeRatio, t.value)}
+                      onClick={() => commitSelection(config.mode === 'optional-pixels' && (!activeRatio || activeRatio === 'auto') ? '1:1' : activeRatio, t.value)}
                     >
                       {t.label}
                     </button>
@@ -243,10 +221,15 @@ export function AspectResolutionPicker({ config, paramValues, onApplyDimensionPa
 
           <div className="ratio-popover-footer">
             <div className="ratio-api-preview">
-              <span style={{ opacity: 0.65 }}>API 提交：</span>
-              <code>{previewSummary}</code>
+              <span>所选规格</span>
+              <strong className="ratio-summary" role={unsupportedTier ? 'alert' : undefined}>{summary}</strong>
+              <details className="param-info">
+                <summary>查看画幅参数</summary>
+                <code>{details}</code>
+                {hasExtraDimensions && <div className="ratio-json-note">检测到扩展 JSON 含画幅字段，提交时将校验互斥关系。</div>}
+              </details>
             </div>
-            {config.note && <div className="ratio-popover-note">{config.note}</div>}
+            {!source && config.note && <div className="ratio-popover-note">{config.note}</div>}
           </div>
         </div>
       )}

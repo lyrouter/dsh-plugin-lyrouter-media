@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
+import { hasMp3Frames, mp3FrameStart } from './audio-inspection.js'
 import { sniffImageExtension } from './storage.js'
 
 export function sniffMediaMime(header: Buffer): string | undefined {
@@ -13,7 +14,7 @@ export function sniffMediaMime(header: Buffer): string | undefined {
   }
   if (header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) return 'video/webm'
   if (header.subarray(0, 4).toString() === 'RIFF' && header.subarray(8, 12).toString() === 'WAVE') return 'audio/wav'
-  if (header.subarray(0, 3).toString() === 'ID3' || (header[0] === 0xff && (header[1] & 0xe0) === 0xe0)) return 'audio/mpeg'
+  if (hasMp3Frames(header)) return 'audio/mpeg'
   if (header.subarray(0, 4).toString() === 'OggS') return 'audio/ogg'
   return undefined
 }
@@ -22,10 +23,29 @@ export async function inspectMediaFile(path: string): Promise<{ size: number; sh
   const hash = createHash('sha256')
   let size = 0
   let header = Buffer.alloc(0)
+  let start = 0
+  // Two Layer III frames fit in 3072 bytes. Skip ID3 in the stream so that
+  // inspecting a file never needs to buffer an embedded picture or a video.
+  const headerLimit = 3072
   for await (const chunk of createReadStream(path)) {
     hash.update(chunk)
+    if (header.length < headerLimit) {
+      const offset = Math.max(0, start - size)
+      if (offset < chunk.length) {
+        header = Buffer.concat([header, chunk.subarray(offset, offset + headerLimit - header.length)])
+        if (!start && header.length >= 10) {
+          const skip = mp3FrameStart(header)
+          if (skip > 0) {
+            start = skip
+            header = skip >= size
+              ? Buffer.from(chunk.subarray(skip - size, skip - size + headerLimit))
+              : header.subarray(skip)
+          }
+        }
+      }
+    }
     size += chunk.length
-    if (header.length < 64) header = Buffer.concat([header, chunk.subarray(0, 64 - header.length)])
   }
-  return { size, sha256: hash.digest('hex'), mime: sniffMediaMime(header) }
+  const mime = start ? (hasMp3Frames(header) ? 'audio/mpeg' : undefined) : sniffMediaMime(header)
+  return { size, sha256: hash.digest('hex'), mime }
 }

@@ -1,3 +1,6 @@
+import { QWEN_IMAGE_3, SEEDANCE_26_FLASH, seedance26Profile } from '../../../src/param-profiles.js'
+import type { AudioSlot } from '../../../src/audio-references.js'
+import { AudioFields } from './AudioFields.js'
 import React from 'react'
 import { Dices, Sliders, X } from 'lucide-react'
 import type { ModelParamProfile, ParamFieldSpec } from '../types.js'
@@ -9,6 +12,9 @@ interface Props {
   rawExtraJson: string
   onChangeRawExtraJson: (text: string) => void
   extraJsonError?: string
+  audio: AudioSlot[]
+  inJson: boolean
+  onChangeAudioSlots: (slots: AudioSlot[]) => void
   onClose: () => void
 }
 
@@ -19,8 +25,12 @@ export function AdvancedParamsDrawer({
   rawExtraJson,
   onChangeRawExtraJson,
   extraJsonError,
+  audio,
+  inJson,
+  onChangeAudioSlots,
   onClose,
 }: Props) {
+  const seedance = seedance26Profile(model?.id)
   const fields: ParamFieldSpec[] = model?.advancedFields ?? []
 
   return (
@@ -29,7 +39,7 @@ export function AdvancedParamsDrawer({
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
           <Sliders size={14} color="#818cf8" />
           <span>
-            模型个性化参数 · {model?.displayName ?? '未选择模型'}
+            高级参数 · {model?.displayName ?? '未选择模型'}
           </span>
         </div>
         <button className="mini-btn" onClick={onClose}>
@@ -41,22 +51,22 @@ export function AdvancedParamsDrawer({
         <div className="drawer-grid">
           {fields.map(field => {
             const val = values[field.key]
+            const sendFalse = model?.id === QWEN_IMAGE_3 || !!seedance ||
+              field.key === 'watermark' || field.key === 'aigc_watermark'
             return (
-              <div key={field.key} className="field-card">
-                <div className="field-label">
-                  <span>{field.label}</span>
-                  <code style={{ fontSize: 10, color: '#818cf8' }}>{field.key}</code>
-                </div>
+              <div key={field.key} className="field-card" data-param-key={field.key}>
+                <div className="field-label">{field.label}</div>
 
                 {field.control === 'boolean' && (
                   <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
+                      aria-label={field.label}
                       checked={val === true}
-                      onChange={e => onChangeValue(field.key, field.key === 'watermark' || field.key === 'aigc_watermark' ? e.target.checked : e.target.checked ? true : undefined)}
+                      onChange={e => onChangeValue(field.key, e.target.checked || sendFalse ? e.target.checked : undefined)}
                     />
                     <span style={{ fontSize: 12, color: '#cbd5e1' }}>
-                      {val === true ? '已开启 (true)' : '默认 / 关闭'}
+                      {val === true ? '已开启' : val === false ? '已关闭' : '默认'}
                     </span>
                   </label>
                 )}
@@ -64,6 +74,7 @@ export function AdvancedParamsDrawer({
                 {field.control === 'select' && (
                   <select
                     className="field-select"
+                    aria-label={field.label}
                     value={val === undefined ? '' : String(val)}
                     onChange={e => onChangeValue(field.key, e.target.value || undefined)}
                   >
@@ -80,6 +91,7 @@ export function AdvancedParamsDrawer({
                   <div style={{ display: 'flex', gap: 5 }}>
                     <input
                       type="number"
+                      aria-label={field.label}
                       className="field-input"
                       min={field.min}
                       max={field.max}
@@ -94,7 +106,7 @@ export function AdvancedParamsDrawer({
                       <button
                         type="button"
                         className="mini-btn"
-                        title="随机生成 Seed"
+                        title="生成随机种子"
                         onClick={() => onChangeValue('seed', Math.floor(Math.random() * 1_000_000_000))}
                       >
                         <Dices size={12} />
@@ -107,6 +119,7 @@ export function AdvancedParamsDrawer({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <input
                       type="range"
+                      aria-label={field.label}
                       min={field.min ?? 0}
                       max={field.max ?? 100}
                       step={field.step ?? 1}
@@ -124,32 +137,40 @@ export function AdvancedParamsDrawer({
                   <input
                     type="text"
                     className="field-input"
-                    placeholder={field.placeholder || `输入 ${field.key}`}
+                    aria-label={field.label}
+                    placeholder={field.placeholder || `输入${field.label}`}
                     value={val === undefined ? '' : String(val)}
                     onChange={e => onChangeValue(field.key, e.target.value.trim() || undefined)}
                   />
                 )}
 
                 {field.description && <div className="field-desc">{field.description}</div>}
+                <details className="param-info">
+                  <summary>参数说明</summary>
+                  对应字段 <code>{field.key}</code>
+                </details>
               </div>
             )
           })}
         </div>
       ) : (
         <div style={{ color: '#939eb4', fontSize: 12, marginBottom: 8 }}>
-          该模型无额外专属开关，你仍可在下方传入自定义 JSON 参数透传给 LYRouter。
+          此模型没有额外开关，可在下方填写扩展 JSON。
         </div>
       )}
 
+      <AudioFields model={model} slots={audio} inJson={inJson} onChange={onChangeAudioSlots} />
+
       <div style={{ marginTop: 12, borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 10 }}>
         <div className="field-label" style={{ marginBottom: 5 }}>
-          <span>开放式自定义扩展参数 JSON（无损透传至 LYRouter 请求体）</span>
+          <label htmlFor="extra-params-json">扩展 JSON{model?.id === SEEDANCE_26_FLASH && '（仅提交此模型支持的字段）'}</label>
           {extraJsonError && <span style={{ color: '#f87171' }}>{extraJsonError}</span>}
         </div>
         <textarea
+          id="extra-params-json"
           className="field-textarea"
           rows={2}
-          placeholder='例如: { "camera_control": "zoom_in", "cfg_scale": 7.5 }'
+          placeholder={model?.id === SEEDANCE_26_FLASH ? '例如 { "output_format": "mov" }' : '例如: { "camera_control": "zoom_in", "cfg_scale": 7.5 }'}
           value={rawExtraJson}
           onChange={e => onChangeRawExtraJson(e.target.value)}
         />

@@ -1,3 +1,8 @@
+import { audioPrompt, audioSlot, withoutVideoMedia, type AudioSlot } from '../audio-references.js'
+import { canvasReferences } from '../canvas-params.js'
+import { videoTaskType, videoSourceMode, resolveCanvasVideoRatio } from '../video-dimensions.js'
+import { billingOverrideError, SOURCE_LABELS } from '../canvas-dimensions.js'
+import { videoReferenceProfile, canvasOptions, canvasExtraParams } from '../param-profiles.js'
 import { DIALOG_POLICY, RESULT_GUIDANCE } from './dialog-policy.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -8,8 +13,12 @@ import { videoFailurePatch, videoTerminalFailure } from '../video-recovery.js'
 import type { LyRouterMediaConfig } from '../config.js'
 import { ImageHostRequiredError } from '../image-host.js'
 import {
+  ReferenceContractError,
   enrichUpstreamReferenceError,
   prepareVideoReferences,
+  preparedVideoFields,
+  orderedReferences,
+  singleOrList,
   shouldRetryWithImageHostOnUpstreamError,
   type PreparedVideoItem,
 } from '../reference-contract.js'
@@ -26,6 +35,9 @@ export function createGenerateVideoTool(
     description:
       `Generate a video from text and/or reference media via LYRouter (https://api.lyrouter.com/v1/videos). ` +
       `Supports firstFramePath, lastFramePath, referenceImagePath, inputReferencePath, referenceAudioPath, seed, enhancePrompt, returnLastFrame, and arbitrary model-specific extraParams. ` +
+      `Use 720p/1080p/4k for bytedance/doubao-seedance-2.6 and 480p/720p/1080p for bytedance/doubao-seedance-2.6-flash. Both support seconds -1 or 4–30 and extraParams.omni_reference_task_type auto/reference/edit/extend. Edit and extend require video. Edit inherits duration. Omit ratio for first frames, edit and extend. Video and audio references each total at most 30 seconds. ` +
+      `Never mix first or last frames with reference images, videos or audio. HappyWan, HappyWan Prime and MiniMax H3 support a last frame alone. H3 Max is limited to text or a single first frame on this integration. HappyWan extend accepts only videos. To use additional images, put all images in referenceImagePaths and describe the desired opening and ending in the prompt. This does not lock the frames. ` +
+      `Use 480p or 720p for Seedance 2.0 Fast/Mini and 2.5 Flash. Seedance and MiniMax H3 frame images control framing. HappyWan edit/extend uses reference_task_type and follows the source video. Magi-2 only supports auto. ` +
       `Automatically handles configured image hosting or reminds the user if a public image host URL is required. ` +
       `Default model: ${config.defaultVideoModel} (defaults to 720P resolution when size/resolution is omitted). ` +
       `[User Confirmation Policy] Video generation is billed per second and takes longer than image generation. If the user did NOT specify a video model or key preferences (aspect ratio/resolution, duration in seconds, native audio toggle) AND did NOT explicitly ask to generate immediately or use defaults: ` +
@@ -54,7 +66,7 @@ export function createGenerateVideoTool(
       },
       size: {
         type: 'string',
-        description: 'Optional pixel dimensions (e.g. "1280x720").',
+        description: 'Optional pixel dimensions or model tier (Seedance 2.6 standard 720p/1080p/4k, Flash 480p/720p/1080p).',
       },
       resolution: {
         type: 'string',
@@ -76,11 +88,19 @@ export function createGenerateVideoTool(
         type: 'array',
         items: { type: 'string' },
         description:
-          'Optional ordered array of subject/style reference image paths or URLs (e.g. 1-4 for Seedance, 1-9 for HappyHorse R2V, 1-10 for Wan 3 / Magi-2).',
+          'Ordered subject/style reference images. See lyrouter_list_media_models for per-model limits.',
       },
       inputReferencePath: {
         type: 'string',
         description: 'Optional input_reference file path or URL for models supporting input_reference.',
+      },
+      inputReferencePaths: {
+        type: 'array', items: { type: 'string' },
+        description: 'Ordered reference video paths or HTTPS URLs. Use this instead of inputReferencePath for multiple videos.',
+      },
+      referenceAudioPaths: {
+        type: 'array', items: { type: 'string' },
+        description: 'Ordered audio paths or HTTPS URLs, independent of generateAudio. Use this instead of referenceAudioPath for multiple audio clips.',
       },
       referenceAudioPath: {
         type: 'string',
@@ -110,16 +130,16 @@ export function createGenerateVideoTool(
         type: 'object',
         additionalProperties: true,
         description:
-          'Optional dictionary of model-specific personalized parameters (e.g. { "omni_reference_task_type": "subject", "output_format": "mp4" }).',
+          'Prefer top-level seconds and generateAudio. Do not duplicate them here. Model-specific parameters, e.g. { "omni_reference_task_type": "edit", "output_format": "mp4" } for Seedance 2.6 with a reference video.',
       },
       wait: {
         type: 'boolean',
         description:
-          'Wait for completion and download MP4 automatically (default: true). Set false to return taskId immediately.',
+          'Wait for completion and download the video automatically (default: true). Set false to return taskId immediately.',
       },
       outputPath: {
         type: 'string',
-        description: 'Optional output MP4 file path (relative to workspace or absolute).',
+        description: 'Optional video file path (relative to workspace or absolute). MP4, MOV and WebM extensions are corrected to match the downloaded file.',
       },
     },
     output: {
@@ -132,6 +152,7 @@ export function createGenerateVideoTool(
           model: { type: 'string', required: true },
           elapsedMs: { type: 'number', required: true },
           credentialSource: { type: 'string', required: true },
+          submittedParams: { type: 'object', additionalProperties: true },
           filePath: { type: 'string' },
           byteSize: { type: 'number' },
           lastFrameUrl: { type: 'string' },
@@ -139,46 +160,43 @@ export function createGenerateVideoTool(
       },
       render(args, value) {
         const usedDefaultModel = !args?.model?.trim()
-        const explicitSize =
-          args?.size ||
-          args?.resolution ||
-          (typeof args?.extraParams?.size === 'string' ? args.extraParams.size : undefined)
-        const displaySize =
-          explicitSize ||
-          (value.model.toLowerCase().includes('happywan') ? '720P（默认）' : '模型默认')
-        const explicitRatio =
-          args?.ratio ||
-          (typeof args?.extraParams?.ratio === 'string' ? args.extraParams.ratio : undefined)
-        const explicitSeconds =
-          typeof args?.seconds === 'number'
-            ? args.seconds
-            : typeof args?.extraParams?.seconds === 'number'
-              ? args.extraParams.seconds
-              : undefined
+        const params = value.submittedParams ?? {
+          ...args?.extraParams, size: args?.size ?? args?.resolution ?? args?.extraParams?.size,
+          ratio: args?.ratio ?? args?.extraParams?.ratio, seconds: args?.seconds ?? args?.extraParams?.seconds,
+        }
+        const first = args?.firstFramePath || args?.extraParams?.first_frame
+        const last = args?.lastFramePath || args?.extraParams?.last_frame
+        const source = videoSourceMode(value.model, { ...params, first_frame: first, last_frame: last })
+        const displaySize = params.size || (value.model.toLowerCase().includes('happywan') ? '720P（默认）' : '模型默认')
+        const ratio = resolveCanvasVideoRatio(value.model, params)
+        const explicitSeconds = params.seconds
 
         const refParts: string[] = []
-        if (args?.firstFramePath) refParts.push('首帧')
-        if (args?.lastFramePath) refParts.push('尾帧')
-        const refImgCount = args?.referenceImagePaths?.length || (args?.referenceImagePath ? 1 : 0)
-        if (refImgCount > 0) refParts.push(`参考图×${refImgCount}`)
-        if (args?.inputReferencePath) refParts.push('参考视频')
-        if (args?.referenceAudioPath) refParts.push('参考音频')
-
+        const count = (value: unknown) => Array.isArray(value) ? value.length : value ? 1 : 0
+        if (count(first)) refParts.push('首帧')
+        if (count(last)) refParts.push('尾帧')
+        const images = args?.referenceImagePaths?.length || count(args?.referenceImagePath || args?.extraParams?.reference_image)
+        const videos = args?.inputReferencePaths?.length || count(args?.inputReferencePath || args?.extraParams?.input_reference)
+        const audios = args?.referenceAudioPaths?.length || count(args?.referenceAudioPath || args?.extraParams?.reference_audio)
+        if (images) refParts.push(`参考图×${images}`)
+        if (videos) refParts.push(`参考视频×${videos}`)
+        if (audios) refParts.push(`参考音频×${audios}`)
         const paramItems: string[] = [
           `模型: ${value.model}${usedDefaultModel ? '（默认）' : ''}`,
           `分辨率: ${displaySize}`,
-          `比例: ${explicitRatio || '自适应/默认'}`,
-          `时长: ${typeof explicitSeconds === 'number' ? (explicitSeconds === -1 ? '自动 (-1)' : `${explicitSeconds}s`) : '模型默认'}`,
+          `比例: ${source ? SOURCE_LABELS[source] : ratio === 'adaptive' ? '自适应/默认' : ratio}`,
+          `时长: ${source === 'edit' ? '跟随源视频' : typeof explicitSeconds === 'number' ? (explicitSeconds === -1 ? '自动 (-1)' : `${explicitSeconds}s`) : '模型默认'}`,
         ]
-        if (typeof args?.generateAudio === 'boolean') {
-          paramItems.push(`原生声音: ${args.generateAudio ? '开启' : '关闭'}`)
+        const audio = value.submittedParams ? value.submittedParams.generate_audio : args?.generateAudio
+        if (typeof audio === 'boolean') {
+          paramItems.push(`原生声音: ${audio ? '开启' : '关闭'}`)
         }
         if (refParts.length > 0) {
           paramItems.push(`参考素材: ${refParts.join(' + ')}`)
         }
-        if (args?.extraParams && Object.keys(args.extraParams).length > 0) {
-          paramItems.push(`扩展参数: ${JSON.stringify(args.extraParams)}`)
-        }
+        const extra = canvasOptions(value.submittedParams ?? args?.extraParams ?? {})
+        for (const key of ['size', 'area', 'ratio', 'aspect_ratio', 'seconds', 'generate_audio']) delete extra[key]
+        if (Object.keys(extra).length) paramItems.push(`扩展参数: ${JSON.stringify(extra)}`)
 
         if (value.filePath) {
           const mb = value.byteSize ? ` (${(value.byteSize / (1024 * 1024)).toFixed(2)} MB)` : ''
@@ -212,30 +230,35 @@ export function createGenerateVideoTool(
     },
     async execute(args, exec) {
       const startedAt = Date.now()
+      const model = args.model?.trim() || config.defaultVideoModel
+      const extras = args.extraParams as Record<string, unknown> | undefined
+      // Match legacy duration conflicts without changing which extras the client submits.
+      const billing = canvasExtraParams(model, extras ?? {})
+      const conflict = billingOverrideError(model, { seconds: args.seconds, generate_audio: args.generateAudio }, billing)
+      if (conflict) throw new ReferenceContractError(conflict)
       const endpoint = await resolveLyRouterEndpoint(ctx)
       const workspaceDir = await resolveWorkspaceDir(ctx, exec)
       store?.setWorkspaceDir(workspaceDir)
       await store?.ensureLoaded()
       store?.assertWritable()
-      const model = args.model?.trim() || config.defaultVideoModel
-
-      const extras = args.extraParams as Record<string, unknown> | undefined
-      const refs = (value: unknown): string[] => typeof value === 'string' && value.trim() ? [value.trim()] :
-        Array.isArray(value) ? value.map(item => {
-          if (typeof item !== 'string' || !item.trim()) throw new Error('参考素材参数必须为文件路径或 HTTPS 链接。')
-          return item.trim()
-        }) : []
-      const firstFrameInputs = args.firstFramePath ? [args.firstFramePath] : refs(extras?.first_frame)
-      const lastFrameInputs = args.lastFramePath ? [args.lastFramePath] : refs(extras?.last_frame)
-      const orderedRefImagePaths = args.referenceImagePaths?.length ? args.referenceImagePaths :
-        args.referenceImagePath ? [args.referenceImagePath] : refs(extras?.reference_image)
-      const inputReferenceInputs = args.inputReferencePath ? [args.inputReferencePath] : refs(extras?.input_reference)
-      const referenceAudioInput = args.referenceAudioPath ?? refs(extras?.reference_audio)[0]
+      const profile = videoReferenceProfile(model)
+      if (!profile && (args.inputReferencePaths?.length || args.referenceAudioPaths?.length)) {
+        throw new Error('当前模型未声明多段视频或音频支持，请改用单段素材或选择支持多段参考的模型。')
+      }
+      const paths = (field: string, single?: string, multiple?: string[]) => profile
+        ? orderedReferences(field, multiple, single, extras?.[field])
+        : orderedReferences(field, multiple?.length ? multiple : single || extras?.[field])
+      const firstFrameInputs = paths('first_frame', args.firstFramePath)
+      const lastFrameInputs = paths('last_frame', args.lastFramePath)
+      const orderedRefImagePaths = paths('reference_image', args.referenceImagePath, args.referenceImagePaths)
+      const inputReferenceInputs = paths('input_reference', args.inputReferencePath, args.inputReferencePaths)
+      const audioPaths = paths('reference_audio', args.referenceAudioPath, args.referenceAudioPaths)
+      const referenceAudioInput = singleOrList(audioPaths)
 
       let prepared = await prepareVideoReferences({
         ctx,
         baseConfig: config.imageHost,
-          lyrouterApiKey: endpoint.apiKey,
+        lyrouterApiKey: endpoint.apiKey,
         workspaceDir,
         model,
         firstFrameInputs,
@@ -243,6 +266,7 @@ export function createGenerateVideoTool(
         referenceImageInputs: orderedRefImagePaths,
         inputReferenceInputs,
         referenceAudioInput,
+        taskType: videoTaskType(model, extras),
         signal: exec.signal,
       })
 
@@ -258,27 +282,15 @@ export function createGenerateVideoTool(
         beforeSubmit: async () => { store?.assertWritable() },
       })
       const submitPrepared = (prepVid: typeof prepared) => {
-        const refImgs = prepVid.referenceImages.map(r => r.value)
-        const inputRefs = prepVid.inputReferences.map(r => r.value)
         return client.submitVideoTask(
           {
-            prompt: args.prompt,
+            prompt: audioPrompt(args.prompt),
             model,
             seconds: args.seconds,
             ratio: args.ratio,
             size: args.size,
             resolution: args.resolution,
-            firstFrame: prepVid.firstFrame?.value,
-            lastFrame: prepVid.lastFrame?.value,
-            referenceImage: refImgs[0],
-            referenceImages: refImgs.length > 0 ? refImgs : undefined,
-            inputReference:
-              inputRefs.length === 0
-                ? undefined
-                : inputRefs.length === 1
-                  ? inputRefs[0]
-                  : inputRefs,
-            referenceAudio: prepVid.referenceAudio?.value,
+            ...preparedVideoFields(prepVid),
             generateAudio: args.generateAudio,
             returnLastFrame: args.returnLastFrame,
             seed: args.seed,
@@ -299,7 +311,7 @@ export function createGenerateVideoTool(
           prepared.lastFrame,
           ...prepared.referenceImages,
           ...prepared.inputReferences,
-          prepared.referenceAudio,
+          ...prepared.referenceAudios,
         ].filter((r): r is PreparedVideoItem => Boolean(r))
         const unhostedLocals = [prepared.firstFrame, prepared.lastFrame, ...prepared.referenceImages].filter((r): r is PreparedVideoItem => Boolean(r && !r.isPublicUrl))
         const localSizes = allRefs.map(r => r.byteSize ?? 0)
@@ -314,7 +326,7 @@ export function createGenerateVideoTool(
             prepared = await prepareVideoReferences({
               ctx,
               baseConfig: config.imageHost,
-          lyrouterApiKey: endpoint.apiKey,
+              lyrouterApiKey: endpoint.apiKey,
               workspaceDir,
               model,
               firstFrameInputs,
@@ -322,6 +334,7 @@ export function createGenerateVideoTool(
               referenceImageInputs: orderedRefImagePaths,
               inputReferenceInputs,
               referenceAudioInput,
+              taskType: videoTaskType(model, extras),
               forceUploadAllLocals: true,
               purpose: 'retry-after-direct-rejection',
               signal: exec.signal,
@@ -355,47 +368,49 @@ export function createGenerateVideoTool(
           const path = ref?.localAbsPath ?? raw
           if (!path) return
           const hit = store.findNodeOutputByFilePath(path)
-          if (hit) parentLinks.push({ nodeId: hit.node.id, sourceIndex: hit.sourceIndex, role })
-          else unlinked.push({ path, role, index })
+          // Canvas edges are unique per source and output. Keep repeated slots by index.
+          if (hit && !parentLinks.some(p => p.nodeId === hit.node.id && p.sourceIndex === hit.sourceIndex)) {
+            parentLinks.push({ nodeId: hit.node.id, sourceIndex: hit.sourceIndex, role })
+          } else unlinked.push({ path, role, index })
         }
         linkIfFound(prepared.firstFrame, firstFrameInputs[0], 'first_frame')
         linkIfFound(prepared.lastFrame, lastFrameInputs[0], 'last_frame')
         prepared.referenceImages.forEach((ref, index) => linkIfFound(ref, orderedRefImagePaths[index], 'reference_image', index))
         prepared.inputReferences.forEach((ref, index) => linkIfFound(ref, inputReferenceInputs[index], 'input_reference', index))
 
+        const audioLinks: { sourceNodeId: string; role: 'reference_audio'; edgeId: string; sourceIndex: number }[] = []
+        const slots = prepared.referenceAudios.map((item, index): AudioSlot => {
+          const slotId = 'audio_' + index
+          const hit = item.localAbsPath && store.findNodeOutputByFilePath(item.localAbsPath)
+          if (hit && hit.node.kind === 'audio' && hit.node.sha256 === item.sha256) {
+            audioLinks.push({ sourceNodeId: hit.node.id, role: 'reference_audio', sourceIndex: 0, edgeId: slotId })
+            return { slotId, kind: 'wired', edgeId: slotId, durationMs: item.durationMs }
+          }
+          if (item.localAbsPath) return { slotId, kind: 'local', path: item.localAbsPath, sha256: item.sha256, durationMs: item.durationMs }
+          return audioSlot(audioPaths[index], slotId)
+        })
         canvasNodeId = store.createNodeId('vid')
-        await store.upsertNode({
+        await store.createDraftWithEdges({
           id: canvasNodeId,
           kind: 'video',
           status: 'running',
           prompt: args.prompt,
           model,
           params: {
-            seconds: args.seconds,
-            ratio: args.ratio,
-            size:
-              args.size ||
-              args.resolution ||
-              (typeof args.extraParams?.size === 'string' ? args.extraParams.size : undefined) ||
-              (model.toLowerCase().includes('happywan') ? '720P' : undefined),
-            resolution: args.resolution,
-            generate_audio: args.generateAudio,
-            seed: args.seed,
-            watermark: args.watermark,
-            ...extraParams,
-            ...(unlinked.length ? { _agentUnlinkedVideoRefs: unlinked } : {}),
-            ...(referenceAudioInput ? { reference_audio: referenceAudioInput } : {}),
+            ...withoutVideoMedia(submitted.submittedParams),
+            ...canvasReferences('video', { _agentUnlinkedVideoRefs: unlinked, ...(slots.length && { _audioSlots: slots }) }),
           },
+          dimensionSource: videoSourceMode(model, {
+            ...submitted.submittedParams,
+            first_frame: Boolean(prepared.firstFrame),
+            last_frame: Boolean(prepared.lastFrame),
+          }),
           taskId: submitted.id,
           ...videoTaskProgress(submitted),
           source: 'agent',
           position: store.pickNextPosition(parentLinks.map(l => l.nodeId)),
-          aspectRatio: args.ratio || '16:9',
           createdAt: Date.now(),
-        })
-        for (const link of parentLinks) {
-          await store.connectEdge({ source: link.nodeId, target: canvasNodeId, role: link.role, sourceIndex: link.sourceIndex })
-        }
+        }, [...parentLinks.map(link => ({ sourceNodeId: link.nodeId, role: link.role, sourceIndex: link.sourceIndex })), ...audioLinks])
       }
 
       if (args.wait === false) {
@@ -409,6 +424,7 @@ export function createGenerateVideoTool(
           model,
           elapsedMs: Date.now() - startedAt,
           credentialSource: endpoint.apiKeyRef,
+          submittedParams: submitted.submittedParams,
         }
       }
 
@@ -450,6 +466,7 @@ export function createGenerateVideoTool(
           byteSize: finished.byteSize,
           elapsedMs: Date.now() - startedAt,
           credentialSource: endpoint.apiKeyRef,
+          submittedParams: submitted.submittedParams,
           ...(finished.lastFrameUrl ? { lastFrameUrl: finished.lastFrameUrl } : {}),
         }
       } catch (err) {

@@ -5,6 +5,7 @@ import type { CanvasNodeData } from '../types.js'
 interface Props {
   mode: 'node' | 'clear-board'
   node?: CanvasNodeData
+  affectedCount?: number
   workspaceOutputDir: string
   onCopyPath: (text: string) => void
   onConfirmRemoveOnly: () => void
@@ -15,6 +16,7 @@ interface Props {
 export function DeleteConfirmModal({
   mode,
   node,
+  affectedCount = 0,
   workspaceOutputDir,
   onCopyPath,
   onConfirmRemoveOnly,
@@ -38,7 +40,7 @@ export function DeleteConfirmModal({
         <div className="modal-title">
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <FolderOpen size={17} color="#f59e0b" />
-            {mode === 'clear-board' ? '清空画布视图确认' : '移除画布节点确认'}
+            {mode === 'clear-board' ? '确认清空画布？' : '确认移除卡片？'}
           </span>
           <button type="button" className="mini-btn" onClick={onClose}>
             <X size={13} />
@@ -47,15 +49,21 @@ export function DeleteConfirmModal({
 
         {mode === 'clear-board' ? (
           <div style={{ fontSize: 12.5, lineHeight: 1.6, color: '#cbd5e1' }}>
-            清空画布仅会移除画布上的节点与连线视图，<strong>不会删除本地磁盘文件</strong>。你之前生成的所有图片和视频都保存在以下本地目录中：
+            将移除所有卡片和连线，<strong>不会删除本地磁盘文件</strong>。当前保存目录如下。
           </div>
         ) : files.length > 0 ? (
           <div style={{ fontSize: 12.5, lineHeight: 1.6, color: '#cbd5e1' }}>
-            该节点对应的文件已保存在本地磁盘（共 {files.length} 个文件），你可以选择仅从画布移除卡片（保留本地文件），或同时删除磁盘文件：
+            {node?.kind === 'audio' ? (
+              <>
+                移除卡片会保留原始音频和已生成的作品。
+                {affectedCount > 0 ? <strong>该音频仍被 {affectedCount} 张卡片引用。移除后，重新生成前需补充音频。</strong>
+                  : '如同时删除本地文件，仅删除插件导入的未使用副本。'}
+              </>
+            ) : '这张卡片有 ' + files.length + ' 个本地文件。仅从画布移除会保留文件，也可选择同时删除以下文件。'}
           </div>
         ) : (
           <div style={{ fontSize: 12.5, lineHeight: 1.6, color: '#cbd5e1' }}>
-            该草稿/未完成节点尚未在本地生成媒体文件，确认从画布中移除吗？
+            这张卡片尚未生成本地媒体文件。
           </div>
         )}
 
@@ -93,7 +101,7 @@ export function DeleteConfirmModal({
           <button type="button" className="icon-btn" onClick={onClose}>
             取消
           </button>
-          {mode === 'node' && files.length > 0 && onConfirmDeleteWithFiles && (
+          {mode === 'node' && files.length > 0 && !affectedCount && onConfirmDeleteWithFiles && (
             <button
               type="button"
               className="icon-btn danger"

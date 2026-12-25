@@ -9,7 +9,7 @@ pnpm run build
 pnpm test
 ```
 
-发布前请运行两套浏览器回归。以下命令在仓库的忽略目录安装测试工具，首次准备需要联网。已有 Chrome 时可直接将 `CHROME_BIN` 设为可执行文件的绝对路径，跳过安装 Chromium 的命令。
+发布前请运行全部浏览器回归。以下命令在仓库的忽略目录安装测试工具，首次准备需要联网。已有 Chrome 时可直接将 `CHROME_BIN` 设为可执行文件的绝对路径，跳过安装 Chromium 的命令。
 
 ```sh
 npm install --prefix .internal/studio-ui --no-save --no-package-lock --ignore-scripts playwright@1.62.1

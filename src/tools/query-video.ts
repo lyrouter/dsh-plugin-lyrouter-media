@@ -17,7 +17,7 @@ export function createQueryVideoTool(
   return defineTool({
     name: 'lyrouter_query_video_task',
     description:
-      'Query the status of an async LYRouter video generation task (aigwt_*), and download the resulting MP4 file once completed.',
+      'Query the status of an async LYRouter video generation task (aigwt_*), and download the resulting video once completed.',
     timeoutMs: config.videoTimeoutMs + 60_000,
     isConcurrencySafe: args => !args.outputPath,
     parameters: {
@@ -33,7 +33,7 @@ export function createQueryVideoTool(
       },
       outputPath: {
         type: 'string',
-        description: 'Optional output MP4 file path when downloading.',
+        description: 'Optional video file path. MP4, MOV and WebM extensions are corrected to match the downloaded file.',
       },
     },
     output: {

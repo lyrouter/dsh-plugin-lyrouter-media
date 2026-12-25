@@ -1,15 +1,8 @@
 export type { PromptEnhancePreset } from '../../src/prompt-enhance.js'
 export type MediaCategory = 'image' | 'edit' | 'video'
 
-export type CanvasEdgeRole =
-  | 'edit_source'
-  | 'edit_extra'
-  | 'mask'
-  | 'first_frame'
-  | 'last_frame'
-  | 'reference_image'
-  | 'input_reference'
-  | 'video_reference'
+import type { CanvasEdgeRole } from '../../src/canvas-roles.js'
+export type { CanvasEdgeRole } from '../../src/canvas-roles.js'
 
 export interface ChatModelItem {
   id: string
@@ -43,36 +36,8 @@ export interface ParamFieldSpec {
   defaultValue?: string | number | boolean
 }
 
-export interface RatioOptionSpec {
-  value: string
-  label: string
-  hint?: string
-  w?: number
-  h?: number
-}
-
-export interface ResolutionTierSpec {
-  value: string
-  label: string
-}
-
-export type DimensionEncodingMode =
-  | 'size-pixels-or-tier'
-  | 'size-pixels-only'
-  | 'aspect-ratio-and-size'
-  | 'aspect-ratio-and-area'
-  | 'ratio-and-size'
-  | 'size-tier-only'
-
-export interface ModelDimensionConfig {
-  mode: DimensionEncodingMode
-  ratios: RatioOptionSpec[]
-  tiers: ResolutionTierSpec[]
-  defaultRatio?: string
-  defaultTier?: string
-  pixelMap?: Record<string, Record<string, string>>
-  note?: string
-}
+import type { ModelDimensionConfig } from '../../src/param-profiles.js'
+export type { ModelDimensionConfig, DimensionEncodingMode, RatioOptionSpec, ResolutionTierSpec } from '../../src/param-profiles.js'
 
 export interface ModelParamProfile {
   id: string
@@ -91,7 +56,7 @@ export interface ModelParamProfile {
 
 export interface CanvasNodeData {
   id: string
-  kind: 'image' | 'video'
+  kind: 'image' | 'video' | 'audio'
   status: 'draft' | 'pending' | 'running' | 'completed' | 'failed'
   prompt: string
   model: string
@@ -103,6 +68,8 @@ export interface CanvasNodeData {
   selectedIndex?: number
   requestedCount?: number
   byteSize?: number
+  durationMs?: number
+  sha256?: string
   taskId?: string
   taskStage?: 'submitting' | 'queued' | 'rendering' | 'downloading'
   progress?: number
@@ -119,6 +86,7 @@ export interface CanvasNodeData {
   source: 'canvas' | 'agent' | 'upload' | 'frame-capture'
   position: { x: number; y: number }
   aspectRatio?: string
+  dimensionSource?: import('../../src/canvas-dimensions.js').DimensionSource
   createdAt: number
   elapsedMs?: number
 }
@@ -133,7 +101,7 @@ export interface CanvasEdgeData {
 }
 
 export interface CanvasBoardSnapshot {
-  version: 1
+  version: 1 | 2
   workspaceDir: string
   outputDir: string
   nodes: CanvasNodeData[]

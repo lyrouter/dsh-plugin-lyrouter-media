@@ -35,18 +35,20 @@ export async function makeMockStudio({ pollMs = 20, imageDelay = 20, downloadDel
   process.env.HOME = join(root, 'home')
   process.env.DSH_HOME = join(root, 'dsh')
   process.env.TMPDIR = join(root, 'tmp')
-  process.env.LYROUTER_API_KEY = 'sk-test-offline-only'
+  const offlineKey = 'sk-test-offline-only'
+  process.env.LYROUTER_API_KEY = offlineKey
   const config = { ...DEFAULT_CONFIG, videoPollIntervalMs: pollMs, videoTimeoutMs: 30_000 }
   const ctx = { get(name) {
-    if (name === 'credentials') return { resolve: async () => ({ value: 'sk-test-offline-only' }) }
+    if (name === 'credentials') return { resolve: async () => process.env.LYROUTER_API_KEY ? { value: offlineKey } : undefined }
     return undefined
   }}
   const globalBoardPath = join(root, 'dsh', 'lyrouter-board.json')
   const store = new CanvasStore(workspace, config.outputDir, persistedBoard ? { globalBoardPath } : undefined)
   if (persistedBoard) await writeFile(globalBoardPath, JSON.stringify({ ...store.getSnapshot(), ...persistedBoard }))
   await store.ensureLoaded()
-  const calls = { chats: [], videos: [], videoReads: [], images: [], blocked: [] }
+  const calls = { imagePaths: [], chats: [], videos: [], videoReads: [], images: [], blocked: [] }
   let chatResponse = `\`\`\`text\n[意图:微缩城市立体剖面]\n${enhanced}\n\`\`\``
+  let chatFinishReason
   let rejectVision = false
   let rejectDownload = false
   let pollMode = 'normal'
@@ -72,7 +74,7 @@ export async function makeMockStudio({ pollMs = 20, imageDelay = 20, downloadDel
       if (rejectVision && Array.isArray(payload.messages[1].content)) {
         return Response.json({ error: { message: 'image input is unsupported' } }, { status: 400 })
       }
-      return Response.json({ choices: [{ message: { content: chatResponse } }] })
+      return Response.json({ choices: [{ finish_reason: chatFinishReason, message: { content: chatResponse } }] })
     }
     if (path === '/v1/videos' && method === 'POST') {
       calls.videos.push(JSON.parse(init.body))
@@ -100,6 +102,7 @@ export async function makeMockStudio({ pollMs = 20, imageDelay = 20, downloadDel
       return Response.json({ id, status: 'completed', progress: 100 })
     }
     if (path === '/v1/images/generations' || path === '/v1/images/edits') {
+      calls.imagePaths.push(path)
       calls.images.push(JSON.parse(init.body))
       await delay(imageDelay)
       return Response.json({ data: [{ b64_json: png.toString('base64') }] })
@@ -121,7 +124,8 @@ export async function makeMockStudio({ pollMs = 20, imageDelay = 20, downloadDel
     })
   }
   return { root, workspace, store, handler, config, calls, seedImage,
-    setChatResponse(value) { chatResponse = value },
+    setCredentialEnabled(enabled) { process.env.LYROUTER_API_KEY = enabled ? offlineKey : '' },
+    setChatResponse(value, reason) { chatResponse = value; chatFinishReason = reason },
     rejectVision(value) { rejectVision = value },
     rejectDownload(value) { rejectDownload = value },
     setPollMode(value) { pollMode = value },
@@ -137,4 +141,65 @@ export async function until(check, timeout = 8_000) {
     await delay(25)
   }
   throw new Error('Timed out awaiting condition')
+}
+
+// Distinct gallery items expose selection mistakes. The mocked download is a container
+// stub, so create a short, decodable video locally to exercise the actual picker preview.
+export async function seedPreviews(page, studio, images) {
+  const { stills, movie } = await page.evaluate(async () => {
+    const c = document.createElement('canvas')
+    c.width = 320
+    c.height = 180
+    const ctx = c.getContext('2d')
+    function paint(hue, x = 208) {
+      const sky = ctx.createLinearGradient(0, 0, 0, 160)
+      sky.addColorStop(0, `hsl(${hue}, 65%, 55%)`)
+      sky.addColorStop(1, '#fac89c')
+      ctx.fillStyle = sky
+      ctx.fillRect(0, 0, c.width, c.height)
+      ctx.beginPath()
+      ctx.arc(x, 73, 32, 0, Math.PI * 2)
+      ctx.fillStyle = '#fff2ce'
+      ctx.fill()
+      for (const [cx, cy, color] of [[110, 74, '#385079'], [250, 94, '#1a2846']]) {
+        ctx.beginPath()
+        ctx.moveTo(cx - 175, 180)
+        ctx.lineTo(cx, cy)
+        ctx.lineTo(cx + 175, 180)
+        ctx.fillStyle = color
+        ctx.fill()
+      }
+    }
+    const stills = [220, 355, 175, 275].map(hue => {
+      paint(hue)
+      return c.toDataURL().split(',')[1]
+    })
+    const stream = c.captureStream(15)
+    const recorder = new MediaRecorder(stream, { mimeType:'video/webm;codecs=vp8' })
+    const chunks = []
+    recorder.ondataavailable = e => chunks.push(e.data)
+    const finished = new Promise((resolve, reject) => {
+      recorder.onstop = resolve
+      recorder.onerror = reject
+    })
+    recorder.start()
+    for (let i = 0; i < 5; i++) {
+      paint(24, 160 + 10 * i)
+      await new Promise(resolve => setTimeout(resolve, 75))
+    }
+    recorder.stop()
+    await finished
+    stream.getTracks().forEach(t => t.stop())
+    return { stills, movie: Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer())) }
+  })
+  for (const [i, path] of images.entries()) {
+    await writeFile(path, Buffer.from(stills[i % stills.length], 'base64'))
+  }
+  const filePath = join(studio.workspace, 'preview.webm')
+  await writeFile(filePath, Buffer.from(movie))
+  await studio.store.upsertNode({
+    id:'video-preview', kind:'video', status:'completed', model:'qwen/happywan', params:{ seconds:7 },
+    source:'canvas', prompt:'视频首帧样例', filePath, byteSize:movie.length,
+    position:{ x:0, y:470 }, createdAt:Date.now(),
+  })
 }

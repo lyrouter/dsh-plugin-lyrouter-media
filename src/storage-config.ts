@@ -14,7 +14,7 @@ export interface MediaStorageSettings {
   customDir?: string
   /** Relative output directory inside session workspace when mode === 'workspace'. */
   workspaceSubDir: string
-  /** When true, stores images under `images/` and videos under `videos/`. */
+  /** When true, uses images/, videos/ and audio/ for each media kind. */
   separateByType: boolean
 }
 
@@ -172,13 +172,12 @@ export async function saveMediaStorageSettings(
 }
 
 /**
- * Computes the effective `(workspaceDir, defaultOutputDir)` pair for saving generated images/videos
- * while respecting both `custom` fixed directory mode and `separateByType` (`images/` vs `videos/`).
+ * Resolves both generated files and imported media with the same storage settings.
  */
 export async function resolveEffectiveMediaSaveTarget(options: {
   sessionWorkspaceDir: string
   defaultOutputDir: string
-  mediaKind?: 'image' | 'video'
+  mediaKind?: 'image' | 'video' | 'audio'
 }): Promise<{
   settings: MediaStorageSettings
   rootDir: string
@@ -187,12 +186,8 @@ export async function resolveEffectiveMediaSaveTarget(options: {
   workspaceFallback?: boolean
 }> {
   const settings = await loadMediaStorageSettings(options.defaultOutputDir)
-  const typeSub =
-    settings.separateByType && options.mediaKind
-      ? options.mediaKind === 'video'
-        ? 'videos'
-        : 'images'
-      : ''
+  const folders = { image: 'images', video: 'videos', audio: 'audio' }
+  const typeSub = settings.separateByType && options.mediaKind ? folders[options.mediaKind] : ''
 
   if (settings.mode === 'custom' && settings.customDir) {
     const rootDir = resolve(expandUserHomePath(settings.customDir))
@@ -251,7 +246,7 @@ export async function pickLocalFolderDialog(): Promise<{
     try {
       const { stdout } = await execFileAsync(
         'osascript',
-        ['-e', 'POSIX path of (choose folder with prompt "选择 LYRouter 图片与视频保存目录")'],
+        ['-e', 'POSIX path of (choose folder with prompt "选择 LYRouter 素材保存目录")'],
         { timeout: 120_000 },
       )
       const picked = stdout.trim().replace(/\/+$/, '') || '/'
@@ -270,7 +265,7 @@ export async function pickLocalFolderDialog(): Promise<{
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
       'Add-Type -AssemblyName System.Windows.Forms',
       '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
-      "$dlg.Description = '选择 LYRouter 图片与视频保存目录'",
+      "$dlg.Description = '选择 LYRouter 素材保存目录'",
       '$dlg.ShowNewFolderButton = $true',
       'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
     ].join('; ')

@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-lyrouter-media",
-  "version": "0.2.2",
-  "description": "LYRouter Studio 是 LYRouter 为 DeepSeek Harness 推出的官方创作插件。聊天框和画布都能直接生图、改图、生视频，支持多图融合、局部重绘、8K 超分和有声视频生成。",
+  "version": "0.2.3",
+  "description": "LYRouter Studio 是 LYRouter 为 DeepSeek Harness 推出的官方创作插件。聊天框和画布都能直接生图、改图、生视频，支持多图融合、局部重绘、8K 超分、参考音频和有声视频生成。",
   "homepage": "https://lyrouter.com",
   "license": "MIT",
   "author": {
@@ -68,7 +68,7 @@
     "sync:mirror": "node scripts/sync-mirror.mjs",
     "prepublishOnly": "npm run typecheck && npm run build && npm test",
     "test": "node tests/verify-contracts.mjs && node --test tests/*.test.mjs",
-    "test:ui": "node tests/v022-polish-ui.mjs && node tests/v022-release-ui.mjs"
+    "test:ui": "node tests/v022-polish-ui.mjs && node tests/v022-release-ui.mjs && node tests/dimensions-ui.mjs && node tests/video-alias-ui.mjs && node tests/selection-ui.mjs && node tests/audio-reference-ui.mjs"
   },
   "dependencies": {
     "yaml": "^2.7.0"

@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Readable } from 'node:stream'
 import { readFile } from 'node:fs/promises'
-import { LyRouterClient, parseEnhancedPromptResponse, PRESET_LABELS } from '../dist/client.js'
+import { LYROUTER_PLUGIN_VERSION, LyRouterClient, parseEnhancedPromptResponse, PRESET_LABELS } from '../dist/client.js'
 import { createGenerateImageTool } from '../dist/tools/generate-image.js'
 import { createEditImageTool } from '../dist/tools/edit-image.js'
 import { createGenerateVideoTool } from '../dist/tools/generate-video.js'
 import { DEFAULT_CONFIG } from '../dist/config.js'
+import { ENHANCEMENT_MAX_TOKENS, IncompleteEnhancementError, readEnhancementContent } from '../dist/prompt-enhance.js'
 import { makeMockStudio, enhanced, png, until } from './helpers/polish-mock.mjs'
 
 async function request(studio, method, path, payload) {
@@ -69,6 +70,38 @@ test('enhance endpoint forwards recipe and model context; cleans labels, preserv
   } finally { studio.close() }
 })
 
+test('AI 润色达到长度上限时拒绝残缺正文，不向模型自动重发', async () => {
+  const studio = await makeMockStudio()
+  try {
+    const client = new LyRouterClient({ baseUrl:'https://api.lyrouter.com/v1', apiKey:'sk-test-offline-only' }, studio.config)
+    const args = { draftPrompt:'给 @图1 加一个圣诞老人', mode:'edit', referenceImages:['data:image/png;base64,' + png.toString('base64')] }
+    for (const reason of ['length', 'MAX_TOKENS', 'max_output_tokens']) {
+      const before = studio.calls.chats.length
+      studio.setChatResponse('[意图:局部改图]\n红白绒袍、白胡须、黑靴，侧', reason)
+      await assert.rejects(client.enhancePrompt(args), IncompleteEnhancementError)
+      assert.equal(studio.calls.chats.length, before + 1)
+      const sent = studio.calls.chats.at(-1)
+      assert.equal(sent.max_tokens, ENHANCEMENT_MAX_TOKENS)
+      assert.ok(sent.max_tokens > 400)
+      assert.ok(Array.isArray(sent.messages[1].content))
+    }
+    const full = '保留 @图1 中的圣诞树和原有文字。' + '松枝上点缀金色铃铛，'.repeat(50) + '侧身面向镜头'
+    studio.setChatResponse('[意图:节日海报]\n' + full, 'stop')
+    assert.equal((await client.enhancePrompt(args)).enhancedPrompt, full)
+    assert.deepEqual(studio.calls.blocked, [])
+  } finally { studio.close() }
+})
+
+test('兼容缺少结束标记的润色回复，不按标点或正文长度猜测截断', () => {
+  const choice = { message:{ content:'柔和侧光，暖色调' } }
+  const usage = { completion_tokens:ENHANCEMENT_MAX_TOKENS }
+  assert.equal(readEnhancementContent({ choices:[choice] }), choice.message.content)
+  assert.equal(readEnhancementContent({ choices:[{ ...choice, finish_reason:'stop' }], usage }), choice.message.content)
+  assert.throws(() => readEnhancementContent({ choices:[choice], usage }), IncompleteEnhancementError)
+  assert.throws(() => readEnhancementContent({ choices:[choice], stop_reason:'max_tokens' }), IncompleteEnhancementError)
+  assert.throws(() => readEnhancementContent({ choices:[{ ...choice, finish_reason:'content_filter' }] }), IncompleteEnhancementError)
+})
+
 test('real canvas route emits queued/rendering/42/downloading, clears stage at completion and retry', async () => {
   const studio = await makeMockStudio()
   const events = []
@@ -102,7 +135,13 @@ test('real canvas route emits queued/rendering/42/downloading, clears stage at c
 
 test('package version, runtime dependency and runtime file whitelist remain bounded', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.2.2')
+  const build = JSON.parse(await readFile(new URL('../dist/plugin-version.json', import.meta.url), 'utf8'))
+  const changelog = await readFile(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
+  assert.equal(build.version, pkg.version)
+  assert.equal(LYROUTER_PLUGIN_VERSION, pkg.version)
+  assert.equal(changelog.match(/^## (\d+\.\d+\.\d+)\b/m)?.[1], pkg.version)
+  assert.doesNotMatch(changelog, /\]\((?:\.\/)?docs\//, 'The npm tarball ships documentation under dist/docs')
   assert.deepEqual(pkg.dependencies, { yaml: '^2.7.0' })
   assert.deepEqual(pkg.files.sort(), ['dist','cordis.patch.yml','README.md','CHANGELOG.md','LICENSE'].sort())
   for (const file of ['THIRD_PARTY_NOTICES.md','PRIVACY.md','docs/installation.md','docs/tools.md','docs/image-host.md']) {

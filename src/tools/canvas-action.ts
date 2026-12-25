@@ -4,6 +4,8 @@ import type { CanvasEdgeRole, CanvasStore } from '../canvas-store.js'
 import type { LyRouterMediaConfig } from '../config.js'
 import { resolveWorkspaceDir } from '../storage.js'
 import { describeStorageStatus } from '../storage-config.js'
+import { bindVideoInputs } from '../server/audio-inputs.js'
+import { bindImageInputs } from '../reference-contract.js'
 
 const VALID_EDGE_ROLES = new Set<CanvasEdgeRole>([
   'edit_source',
@@ -14,6 +16,7 @@ const VALID_EDGE_ROLES = new Set<CanvasEdgeRole>([
   'reference_image',
   'input_reference',
   'video_reference',
+  'reference_audio',
 ])
 
 export function createCanvasActionTool(
@@ -81,8 +84,9 @@ export function createCanvasActionTool(
           'reference_image',
           'input_reference',
           'video_reference',
+          'reference_audio',
         ],
-        description: 'For connect_nodes (or create_draft with sourceNodeId): optional reference edge role.',
+        description: 'Reference role. An audio card can only be a reference_audio input on a video card.',
       },
       edgeId: {
         type: 'string',
@@ -145,7 +149,7 @@ export function createCanvasActionTool(
           label: e.label,
         }))
         const lines = [
-          `LYRouter Studio 画布当前共有 ${nodes.length} 个节点、${edges.length} 条连线（存储目录：${storage.effectiveDir}）：`,
+          `LYRouter Studio 画布当前共有 ${nodes.length} 张卡片、${edges.length} 条连线（存储目录：${storage.effectiveDir}）：`,
           ...nodes.map(
             n =>
               `- [${n.id}] (${n.kind}/${n.status}, ${n.model || '未选模型'}) ${n.prompt || '(无提示词)'}${n.filePath ? ` -> ${n.filePath}` : ''}`,
@@ -168,43 +172,33 @@ export function createCanvasActionTool(
       }
 
       if (action === 'create_draft') {
+        if (args.kind != null && args.kind !== 'image' && args.kind !== 'video') throw new Error('仅支持创建图片或视频草稿。')
         const kind = args.kind === 'video' ? 'video' : 'image'
         const model =
           args.model?.trim() ||
           (kind === 'video' ? config.defaultVideoModel : config.defaultImageModel)
         const parentIds = args.sourceNodeId ? [args.sourceNodeId] : undefined
         const nodeId = store.createNodeId(kind === 'video' ? 'vid' : 'img')
-        const node = await store.upsertNode({
+        const params = (args.params as Record<string, unknown> | undefined) ?? {}
+        const workspace = await resolveWorkspaceDir(ctx, exec)
+        const role = args.role && VALID_EDGE_ROLES.has(args.role as CanvasEdgeRole) ? args.role as CanvasEdgeRole : undefined
+        const { node, edges } = await store.createDraftWithEdges({
           id: nodeId,
           kind,
           status: 'draft',
           prompt: args.prompt?.trim() ?? '',
           model,
-          params: (args.params as Record<string, unknown> | undefined) ?? {},
+          params: kind === 'video' ? await bindVideoInputs(params, workspace) : bindImageInputs(params, workspace),
           source: 'agent',
           position: store.pickNextPosition(parentIds),
-          aspectRatio: kind === 'video' ? '16:9' : undefined,
           createdAt: Date.now(),
-        })
-
-        let createdEdgeId: string | undefined
-        if (args.sourceNodeId && store.getNode(args.sourceNodeId)) {
-          const safeRole =
-            args.role && VALID_EDGE_ROLES.has(args.role as CanvasEdgeRole)
-              ? (args.role as CanvasEdgeRole)
-              : undefined
-          const edge = await store.connectEdge({
-            source: args.sourceNodeId,
-            target: node.id,
-            role: safeRole,
-          })
-          createdEdgeId = edge.id
-        }
+        }, args.sourceNodeId ? [{ sourceNodeId: args.sourceNodeId, role }] : [])
+        const createdEdgeId = edges[0]?.id
 
         return {
           ok: true,
           action,
-          summary: `已在 LYRouter Studio 画布创建${kind === 'video' ? '视频' : '图片'}草稿节点 ${node.id}（模型：${node.model}）${createdEdgeId ? `，并已从 ${args.sourceNodeId} 自动连线 (${createdEdgeId})` : ''}。`,
+          summary: `已在 LYRouter Studio 画布创建${kind === 'video' ? '视频' : '图片'}草稿卡片 ${node.id}（模型：${node.model}）${createdEdgeId ? `，并已从 ${args.sourceNodeId} 自动连线 (${createdEdgeId})` : ''}。`,
           nodeId: node.id,
           ...(createdEdgeId ? { edgeId: createdEdgeId } : {}),
         }
@@ -250,7 +244,7 @@ export function createCanvasActionTool(
         return {
           ok: true,
           action,
-          summary: `已对 LYRouter Studio 画布中的 ${snapshot.nodes.length} 个节点完成一键智能排版。`,
+          summary: `已对 LYRouter Studio 画布中的 ${snapshot.nodes.length} 张卡片完成一键智能排版。`,
           nodeCount: snapshot.nodes.length,
         }
       }
@@ -274,19 +268,18 @@ export function createCanvasActionTool(
           return {
             ok: false,
             action,
-            summary: `画布中未找到节点 ${args.nodeId}。`,
+            summary: `画布中未找到卡片 ${args.nodeId}。`,
           }
         }
-        const fileHint =
-          res.deletedFiles.length > 0
-            ? `，已同步清理 ${res.deletedFiles.length} 个本地文件`
-            : res.preservedFiles.length > 0
-              ? `，已保留本地文件：${res.preservedFiles.join(', ')}`
-              : ''
+        const removed = res.deletedFiles.length ? `，已删除 ${res.deletedFiles.length} 个本地文件` : ''
+        const preserved = args.deleteFiles
+          ? '，其余文件仍被引用、受保护或无法删除，已保留'
+          : '，已保留本地文件'
+        const fileHint = removed + (res.preservedFiles.length ? preserved + '：' + res.preservedFiles.join(', ') : '')
         return {
           ok: true,
           action,
-          summary: `已从画布移除节点 ${args.nodeId}${fileHint}。`,
+          summary: `已从画布移除卡片 ${args.nodeId}${fileHint}。`,
           deletedFiles: res.deletedFiles,
           preservedFiles: res.preservedFiles,
         }
